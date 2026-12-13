@@ -105,5 +105,5 @@ with ExitStack() as rollback:
     if raw != receipt:
         replace(manifest, receipt)
     rollback.pop_all()
-print(f"agy-pi {'removed from' if uninstall else 'installed in'} {config} and {skills}")
+print(f"agy-pi-mode {'removed from' if uninstall else 'installed in'} {config} and {skills}")
 PY

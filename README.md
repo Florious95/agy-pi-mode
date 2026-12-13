@@ -1,18 +1,18 @@
-# agy-pi
+# agy-pi-mode
 
-在 Antigravity CLI 里使用接近 [Pi](https://github.com/earendil-works/pi) 的编码助手提示和长会话压缩流程。日常用 `agy --agent core` 启动；需要压缩时，在同一会话依次发送 `/pi-compact` → `/compact` → `/pi-resume`。
+为 Antigravity CLI 提供 Pi 模式，模拟 [Pi](https://github.com/earendil-works/pi) 的系统指令和长会话压缩、恢复流程。日常用 `agy --agent core` 启动；需要压缩时，在同一会话依次发送 `/pi-compact` → `/compact` → `/pi-resume`。
 
 这是社区维护的 CLI 定制，不需要安装 Pi。模型调用、工具执行、权限和原生压缩仍由 Antigravity 负责。
 
 ## 安装
 
-面向 macOS 和 Linux。需要可用的 [Antigravity CLI](https://antigravity.google/docs/cli/reference/)、Git（下载源码）、`sh` 和 Python 3.8+（只用标准库）。在**没有 `agy-pi/` 同名目录**的位置，以普通用户运行：
+面向 macOS 和 Linux。需要可用的 [Antigravity CLI](https://antigravity.google/docs/cli/reference/)、Git（下载源码）、`sh` 和 Python 3.8+（只用标准库）。在**没有 `agy-pi-mode/` 同名目录**的位置，以普通用户运行：
 
 ```sh
-git clone https://github.com/Florious95/agy-pi.git && sh agy-pi/install.sh
+git clone https://github.com/Florious95/agy-pi-mode.git && sh agy-pi-mode/install.sh
 ```
 
-这条命令会下载并执行 `main` 分支的安装脚本，源码保留在 `agy-pi/`。如果要先审阅，只执行 `&&` 前的克隆命令。检查 [安装脚本](install.sh)、[主代理](agents/core.md)、[钩子](hooks/) 和 [两个 Skill](skills/)，确认后再运行 `sh agy-pi/install.sh`。
+这条命令会下载并执行 `main` 分支的安装脚本，源码保留在 `agy-pi-mode/`。如果要先审阅，只执行 `&&` 前的克隆命令。检查 [安装脚本](install.sh)、[主代理](agents/core.md)、[钩子](hooks/) 和 [两个 Skill](skills/)，确认后再运行 `sh agy-pi-mode/install.sh`。
 
 安装到当前用户，不改全局 `hooks.json`：
 
@@ -52,20 +52,22 @@ agy --agent core
 
 ## 更新、回滚与卸载
 
-以下命令在 `agy-pi/` 的上级目录执行。更新前记下当前提交号，便于回滚：
+以下命令在 `agy-pi-mode/` 的上级目录执行。旧版用户无需重装或重命名目录，安装路径不变。如果源码仍在 `agy-pi/`，请将下列命令中的 `agy-pi-mode` 换成 `agy-pi`。
+
+更新前记下当前提交号，便于回滚：
 
 ```sh
-git -C agy-pi rev-parse HEAD
-git -C agy-pi pull --ff-only && sh agy-pi/install.sh
+git -C agy-pi-mode rev-parse HEAD
+git -C agy-pi-mode pull --ff-only && sh agy-pi-mode/install.sh
 ```
 
 卸载只移除本工具管理的文件，不删除工作项目里的检查点：
 
 ```sh
-sh agy-pi/install.sh --uninstall
+sh agy-pi-mode/install.sh --uninstall
 ```
 
-要回滚，先执行上面的卸载命令，再用 `git -C agy-pi checkout <原提交号>` 切回已审阅的版本，按该版本的说明安装。
+要回滚，先执行上面的卸载命令，再用 `git -C agy-pi-mode checkout <原提交号>` 切回已审阅的版本，按该版本的说明安装。
 
 ## 验证范围
 
