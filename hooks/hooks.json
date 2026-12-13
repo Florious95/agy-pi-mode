@@ -1,0 +1,10 @@
+{
+  "core-session-context": {
+    "SessionStart": [
+      {"type": "command", "command": "__AGY_PI_COMMAND__", "timeout": 10}
+    ],
+    "PreInvocation": [
+      {"type": "command", "command": "__AGY_PI_COMMAND__", "timeout": 10}
+    ]
+  }
+}
