@@ -90,6 +90,9 @@ def context(common):
             parts.extend([f"Rules from {path}:", path.read_text(encoding="utf-8", errors="replace")])
     parts.append("Available skills (read the matching SKILL.md with read_file before use):")
     parts.extend(skills(dirs))
+    current = common.get('conversationId') or ''
+    if re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', current):
+        parts.append(f'Current conversationId (supersedes prior or parent IDs): {current}')
     return "\n".join(parts)
 
 

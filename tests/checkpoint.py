@@ -211,6 +211,37 @@ with TemporaryDirectory(prefix='offline checkpoint ') as directory:
     for file in cp.parent.iterdir():
         file.unlink()
 
+    # CLI 1.5.22: skill text is appended outside the actual user request.
+    def wrapped(request, extra=''):
+        return user(f'<USER_REQUEST>\n{request}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>host</ADDITIONAL_METADATA>{extra}')
+
+    command = wrapped('/pi-compact', '<SKILL>instructions</SKILL>')
+    current = assistant('', tool_calls=[dict(name='run_command', args={})])
+    live = [wrapped('goal'), dict(type='SYSTEM_MESSAGE', content='host identity'),
+            assistant('ack', input_tokens=10, cache_read_tokens=2, output_tokens=1),
+            wrapped('x'*32000), dict(type='ERROR_MESSAGE', status='DONE', error='transient retry'),
+            assistant('last decision\n')]
+    export(live)  # command has not flushed yet
+    unflushed = prepare()
+    export(live + [command, current])
+    out = prepare()
+    assert out == unflushed and 'goal' in out and 'host' not in out and '脚本独管留尾' in out
+    run('save', key(out), stdin=SUMMARY)
+    assert run('restore', CODE) == SUMMARY + '@@ 3 user\n' + 'x'*32000 + '\n@@ 5 assistant\nlast decision\n\n@@ END\n'
+    original = cp.read_bytes()
+    tools = [current, dict(type='GENERIC', content='old restore', truncated_fields=['content'])]
+    live += [command, *tools, dict(type='CHECKPOINT'), wrapped('/pi-resume'), *tools]
+    export(live + [dict(wrapped('partial'), truncated_fields=['content']), command])
+    prepare(fails=True)
+    assert cp.read_bytes() == original
+    export(live + [wrapped('new report' + 'z'*32000), assistant('last update'), command])
+    out = prepare()
+    assert 'last decision' in out and 'old restore' not in out and 'last update' not in out
+    run('save', key(out), stdin=SUMMARY)
+    assert run('restore', CODE).count('last update') == 1
+    for file in cp.parent.iterdir():
+        file.unlink()
+
     # Synthetic HOME. The CLI's documented location is resolved only for the
     # supplied current identity. An unrelated conversation is never selected.
     brain = base / '.gemini/antigravity-cli/brain'
