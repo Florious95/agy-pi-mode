@@ -44,9 +44,9 @@ agy --agent core
 
 在同一项目、同一会话里，每次发送一条，等上一步完成。无需复制路径或会话 ID。
 
-1. `/pi-compact`：先调用脚本定位当前会话 JSONL，按 Pi 的估算（可见字符数 ÷ 4）从尾部保留约 8,000 token，不拆开工具调用与结果。模型只写更早内容的语义摘要。**看到 `[pi:…] 已保存` 后再继续**；若提示无需压缩、来源不可用或原文不全，就停在这一步。
+1. `/pi-compact`：直接运行随附脚本，从当前会话末尾保留约 8,000 估算 token（正文字符数 ÷ 4）。模型只写更早内容的语义摘要。**看到 `[pi:…] 已保存` 后再继续**；若提示无需压缩或来源不可用，就停在这一步。
 2. `/compact`：由 [Antigravity 原生命令](https://antigravity.google/docs/commands/compact/) 压缩上下文。两个 Skill 都不会替你执行它。
-3. `/pi-resume`：核对本会话的检查点，按“摘要 → 保留的近期原文 → 截止点后的新消息”恢复上下文。有多个候选时按标题编号选择；找不到可核对的原文时会报告缺口，不猜最近的文件。
+3. `/pi-resume`：直接恢复当前会话的摘要和近期原文，再衔接后续消息。不扫描旧档，也不猜最近的文件。
 
 Pi 默认保留 20,000，本项目固定为 8,000。它只用于选切点，不是硬上限，也不代表 Gemini 实际 token 或恢复后的总用量：完整消息或工具组跨线时会超出，数字、中文等密集文本的实际 token 可能明显更多。
 
@@ -54,13 +54,13 @@ Pi 默认保留 20,000，本项目固定为 8,000。它只用于选切点，不�
 
 ### 脚本怎样取得原文
 
-[脚本](skills/pi-compact/scripts/checkpoint.py) 只用宿主已提供、授权且能唯一对应**当前会话**的 `transcriptPath`，或按 `conversationId` 定向读取 `~/.gemini/antigravity-cli/brain/<conversationId>/.system_generated/logs/transcript.jsonl`。不扫描其他会话，不取最新修改的文件，不用父会话 ID。识别 CLI 的 `<USER_REQUEST>` 包装，排除本次命令及展开的 Skill 内容。命令尚未写入时，使用已完成的上轮末尾。增量时排除先前包装的压缩、恢复命令及其工具回显，避免把原文重复送回摘要。
+[脚本](skills/pi-compact/scripts/checkpoint.py) 按 `core` 注入的当前 `conversationId` 定向读取 `~/.gemini/antigravity-cli/brain/<conversationId>/.system_generated/logs/transcript.jsonl`，也可用宿主提供的当前 `transcriptPath`。不扫描其他会话，不取最新文件，不用父会话 ID。旧 Markdown 不影响执行，不会被认成本轮历史。
 
-[官方钩子文档](https://antigravity.google/docs/hooks/) 说明了这两个字段和路径，未承诺普通 [Skill](https://antigravity.google/docs/skills/) 会得到这些字段，也未规定逐行存储格式。**没有可信身份、文件缺失或格式不支持就停止**，不再让模型凭记忆重建对话。只安装 Skill 或使用其他代理时，若宿主没有提供身份线索，无法保证自动定位。
+[官方钩子文档](https://antigravity.google/docs/hooks/) 说明了这些字段和路径，不保证单独的 [Skill](https://antigravity.google/docs/skills/) 能得到它们。宿主未提供当前身份或无法读取源文件时，报告原因，不现场写替代脚本或凭记忆重建历史。
 
-- 脚本只读一个指定来源。按 `step_index` 稳定排序，不要求从 0 起、连续或唯一。同号事件保留文件中的先后顺序，即使同文也分别保留。按命令所在行切断，而非排除这个编号的所有记录。支持的文本记录包括：`USER_INPUT`、`PLANNER_RESPONSE` / `AGENT_RESPONSE`、带 ID 的 `tool_calls` 及配对的 `TOOL_RESPONSE` / `TOOL_RESULT` 或同名工具步骤。正文为 `content` / `text` 字符串或纯文本块；参数为 `args` / `arguments`，结果由 `tool_call_id` 关联。系统消息、思考、宿主重试错误和原生压缩标记不作正文。未识别的格式、图片、缺少配对 ID 的业务工具、未完成调用或被源标记为截断的正文（`truncated_fields`）会使操作停止。即使界面能看到全文，脚本也不能从截断的 JSONL 补回缺字。[流式增量事件](https://antigravity.google/docs/cli/headless/) 不等同于完整对话。
+- 脚本按源文件行序提取，不按 `step_index` 重排或去重。用户请求、助手答复和工具内容按角色显示；没有 ID 的调用和 `GENERIC` 输出各自保留，不虚构关联。陌生记录和非 JSON 文本按原行保留。系统上下文、思考、原生压缩标记和压缩命令自身的输出不作业务正文。若来源已截断，只保留能读到的部分，不能补回缺字。[流式增量事件](https://antigravity.google/docs/cli/headless/) 不等同于完整对话。
 - `prepare` 由脚本选切点、区分跨轮前缀，向模型返回旧摘要和本次待摘要部分；`save` 只接收短摘要。两步都不输出留尾正文。脚本先保存独立原文，再原子替换摘要及指向该代原文的校验信息。`restore` 校验后依次输出摘要、角色标注的近期原文各一次。旧 `PI1` 合并档和更早的 Markdown 档仍可按原边界恢复。
-- 增量压缩不要求保留从 0 开始的旧历史。脚本在本地接回旧留尾，校验重叠并合并后续记录；新窗口可从留尾中途或截止点之后开始。跳号本身不能证明丢失了消息，也无法据此补回来源未提供的内容。已知留尾的重叠部分缺失或冲突、工具未配对或输出截断则停止。此处说明的是文件和工具行为，未测实际模型 token 降幅。
+- 再次压缩沿用本会话的语义摘要。已摘要的前缀仍在源中时跳过它；若来源已滚动，直接处理现有文本，不要求找回原切点。
 
 ## 更新、回滚与卸载
 
@@ -85,7 +85,7 @@ sh agy-pi-mode/install.sh --uninstall
 
 在源码目录运行 `python3 -I -B tests/smoke.py` 和 `python3 -I -B tests/checkpoint.py`。使用临时用户目录与合成会话离线检查安装、更新、卸载、钩子、原文投影、切点、增量恢复与失败保护，不启动 `agy`。
 
-在 Antigravity CLI 1.5.22 上，用绑定本项目钩子的独立测试代理、分批输入的合成文本，实际运行过三条命令：核对了独立留尾、原生压缩回执、恢复后的首中末记录和最后一轮裁决。另有单条超长输入在宿主记录中被截断的反例。这不是对任意业务工具、超长单条输入或其他版本的保证。原生 `CHECKPOINT` 记录格式如有变化，压缩后自动补入规则可能失效。
+实测 Antigravity CLI 1.5.22：在 `core` 会话中运行离线计算，退出后重新打开同一对话。工作项目中已有独立旧 Markdown。三条命令正常运行，恢复后能复述工具输出的完整 SHA-256、合成样本数据和最后一轮裁决。这不保证所有历史会话都带有当前 ID，或宿主会保存超长输入的全文。
 
 两个 Skill 是给模型的操作说明，不能改写宿主的系统消息或原生历史。它们参考 [Pi 1.10 的压缩机制](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/docs/compaction.md)，不保证切点、消息角色、模型输入或回复与 Pi 逐字一致。
 
