@@ -168,18 +168,48 @@ with TemporaryDirectory(prefix='offline checkpoint ') as directory:
     cp.unlink()
 
     # f348196 stopped with 'missing or out-of-order step' for a gap, a
-    # reordered append or a replay. Only identical records at one ID collapse.
+    # reordered append or repeated IDs. Even identical messages can be distinct.
     same = dict(user('repeat'), step_index=37)
     last = dict(user('tail'*8000), step_index=61)
     sparse = [last, same, dict(same, step_index=42), same, dict(end, step_index=80)]
     export(sparse)
     out = prepare('--through', '61')
     assert 'first=61 through=61' in out and 'tail' not in out
-    assert out.count('repeat') == 2 and out.index('37 user') < out.index('42 user')
+    assert out.count('repeat') == 3 and out.index('37 user') < out.index('42 user')
     prepare('--through', '79', fails=True)
-    for conflict in (dict(same, content='changed'), dict(same, status='RUNNING')):
-        export(sparse + [conflict]); prepare(fails='conflicting records at step 37')
+    export(sparse + [dict(same, status='RUNNING')]); prepare(fails=True)
     export([dict(user('negative'), step_index=-1), end]); prepare(fails='invalid step -1')
+
+    # 5528214: 'conflicting records at step 1096'. The cut, retained messages,
+    # parallel results and the command can all share the same step.
+    tied = [dict(r, step_index=1096) for r in (
+        user('earlier'), user('later-prefix' + 'a'*16000), user('tied-A' + 'x'*7000),
+        assistant('tied-B'), call, error, dict(big, content='tied-C'),
+        user('tied-D' + 'b'*12000), end)]
+    export(tied)
+    out = prepare()
+    assert 'first=1096 through=1096' in out and 'earlier' in out and 'later-prefix' not in out
+    saved = run('save', key(out), stdin=SUMMARY)
+    ordered = ['tied-A', 'tied-B', '执行检查', 'call run_command t1', 'call read_file t2',
+               'tool read_file t2 failed', '未找到\n文件', 'tool run_command t1 result', 'tied-C', 'tied-D']
+    restored = run('restore', CODE)
+    assert all(restored.count(s) == 1 and s not in out + saved for s in ordered)
+    assert list(map(restored.index, ordered)) == sorted(map(restored.index, ordered))
+    # Append another event at the previous cutoff, then start the rolling log
+    # inside that step at the first parallel result. Both windows must agree.
+    more = tied + [dict(assistant('tied-E'), step_index=1096),
+                   dict(user('c'*17000), step_index=1100), dict(end, step_index=1101)]
+    export(more); full = prepare()
+    export(more[5:]); out = prepare()
+    assert full.split('\n', 1)[1] == out.split('\n', 1)[1]
+    assert out.count('later-prefix') == 1 and 'earlier' not in out
+    saved = run('save', key(out), stdin=SUMMARY)
+    restored = run('restore', CODE)
+    ordered.append('tied-E')
+    assert all(restored.count(s) == 1 and s not in out + saved for s in ordered)
+    assert list(map(restored.index, ordered)) == sorted(map(restored.index, ordered))
+    for file in cp.parent.iterdir():
+        file.unlink()
 
     # Synthetic HOME. The CLI's documented location is resolved only for the
     # supplied current identity. An unrelated conversation is never selected.
