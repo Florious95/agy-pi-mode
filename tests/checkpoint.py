@@ -32,9 +32,11 @@ Offline only.
 def run(*args, stdin='', fails=False):
     proc = subprocess.run([sys.executable, '-I', '-B', str(SCRIPT), *args], cwd=base,
                           env={'HOME': str(base)}, input=stdin.encode(), capture_output=True)
-    assert bool(proc.returncode) == fails, (proc.returncode, proc.stderr[:200])
+    assert bool(proc.returncode) == bool(fails), (proc.returncode, proc.stderr[:200])
     if fails:
-        assert b'Traceback' not in proc.stderr and not proc.stdout
+        assert b'Traceback' not in proc.stderr and not proc.stdout and str(base).encode() not in proc.stderr
+        if isinstance(fails, str):
+            assert proc.stderr.decode().strip() == 'Checkpoint stopped: ' + fails
     return proc.stdout.decode('utf-8')
 
 
@@ -47,7 +49,7 @@ def assistant(content, **fields):
 
 
 def export(rows, start=0):
-    lines = [dict(step_index=start+i, conversation_id=BRANCH, created_at='2026-01-01T10:00:00Z',
+    lines = [dict({'step_index': start+i}, conversation_id=BRANCH, created_at='2026-01-01T10:00:00Z',
                   metadata={'duration': 1, 'model': 'test'}, **row) for i, row in enumerate(rows)]
     data = ''.join(json.dumps(row) + '\n' for row in lines).encode()
     source.write_bytes(data)
@@ -165,6 +167,20 @@ with TemporaryDirectory(prefix='offline checkpoint ') as directory:
     assert run('restore', CODE) == payload + '@@ END\n'
     cp.unlink()
 
+    # f348196 stopped with 'missing or out-of-order step' for a gap, a
+    # reordered append or a replay. Only identical records at one ID collapse.
+    same = dict(user('repeat'), step_index=37)
+    last = dict(user('tail'*8000), step_index=61)
+    sparse = [last, same, dict(same, step_index=42), same, dict(end, step_index=80)]
+    export(sparse)
+    out = prepare('--through', '61')
+    assert 'first=61 through=61' in out and 'tail' not in out
+    assert out.count('repeat') == 2 and out.index('37 user') < out.index('42 user')
+    prepare('--through', '79', fails=True)
+    for conflict in (dict(same, content='changed'), dict(same, status='RUNNING')):
+        export(sparse + [conflict]); prepare(fails='conflicting records at step 37')
+    export([dict(user('negative'), step_index=-1), end]); prepare(fails='invalid step -1')
+
     # Synthetic HOME. The CLI's documented location is resolved only for the
     # supplied current identity. An unrelated conversation is never selected.
     brain = base / '.gemini/antigravity-cli/brain'
@@ -200,12 +216,15 @@ with TemporaryDirectory(prefix='offline checkpoint ') as directory:
     second = batch[4:] + [dict(type='CHECKPOINT'), user('c'*17000), end]
     export([dict(error, error='changed')] + second[1:], start=41)
     run('prepare', str(scoped), fails=True)
-    export(second[4:], start=45)  # gap at step 44
-    run('prepare', str(scoped), fails=True)
+    export(second[4:], start=45)  # No overlap; skipped IDs alone are not a conflict.
+    assert 'first=43 through=46' in prepare()
     assert cp.read_bytes() == original
-    export(second, start=41)
+    # Sparse rolling window: results appended out of order; no invented steps.
+    sparse = [dict(r, step_index=n) for n, r in zip([41, 42, 43, 44, 50, 66, 90], second)]
+    export(sparse[:2] + sparse[3:]); prepare(fails='saved overlap mismatch at step 43')
+    export([sparse[1], sparse[0], *sparse[2:]])
     out = run('prepare', str(scoped))
-    assert 'first=43 through=46' in out and 'NOW_SUMMARIZABLE' in out and '执行检查' in out
+    assert 'first=43 through=66' in out and 'NOW_SUMMARIZABLE' in out and '执行检查' in out
     assert 'initial' not in out and SUMMARY.strip() in out and cp.read_bytes() == original
     saved = run('save', key(out), stdin=SUMMARY)
     assert secret not in out + saved + cp.read_text()
@@ -214,9 +233,9 @@ with TemporaryDirectory(prefix='offline checkpoint ') as directory:
     assert restored.index(SUMMARY) < restored.index(secret) < restored.index('c'*17000)
     assert 'NOW_SUMMARIZABLE' not in restored and not tail.exists()
     assert len(list(cp.parent.iterdir())) == 2
-    # Adjacent rolling snapshot: no overlap at all, but no lost steps either.
-    export([end, dict(type='CHECKPOINT'), assistant('d'*32000), end], start=47)
-    assert 'first=49 through=49' in prepare()
+    # Later rolling snapshot with no overlap.
+    export([end, dict(type='CHECKPOINT'), assistant('d'*32000), end], start=90)
+    assert 'first=92 through=92' in prepare()
     old = cp.read_bytes()
     source.unlink()
     run('prepare', '--branch', BRANCH, fails=True)
