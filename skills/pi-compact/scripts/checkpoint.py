@@ -11,6 +11,7 @@ from tempfile import NamedTemporaryFile
 ROOT = Path('.pi-compact')
 BUDGET = 8000
 STORAGE = {'created_at', 'conversation_id', 'model', 'usage', 'metadata', 'thinking', 'source', 'id'}
+HIDDEN = ('SYSTEM', 'THINKING', 'CHECKPOINT')
 
 
 def require(ok, message='unsupported or incomplete transcript'):
@@ -57,11 +58,11 @@ def text(value):
     return value
 
 
-# Each step has one cut position, even for several parallel calls. Headers and IDs
+# Each message has one cut position, even for several parallel calls. Headers and IDs
 # aren't charged as message text. Never infer a pairing from adjacency or name.
 def project(row, pending, seen):
     kind = row['type']
-    if kind in ('SYSTEM', 'THINKING', 'CHECKPOINT'):
+    if kind in HIDDEN:
         require(not pending and not row.get('tool_calls'))
         return None
     require(row.get('status', 'DONE') in ('DONE', 'ERROR') and not row.get('truncated'))
@@ -129,8 +130,8 @@ def resolve(source, branch):
 
 
 def transcript(source, branch, through, prior, old):
-    # Logical step IDs can be sparse and append order need not be logical order.
-    records = {}
+    # A step orders events; it does not identify one. Stable sort keeps ties in source order.
+    records = []
     with source.open('rb') as f:
         for n, raw in enumerate(f, 1):
             row = decode(raw.decode('utf-8'))
@@ -138,54 +139,72 @@ def transcript(source, branch, through, prior, old):
             step = row['step_index']
             require(step >= 0, f'invalid step {step}')
             require(row.get('conversation_id', branch) == branch, f'different conversation at step {step}')
-            row = {k: row[k] for k in sorted(row.keys() - STORAGE)}
-            require(step not in records or encode(records[step]) == encode(row), f'conflicting records at step {step}')
-            records[step] = row
-    require(records, 'empty transcript')
-    steps = sorted(records)
-    # Exclude the current command and any already logged helper invocation.
-    user = next((s for s in reversed(steps) if records[s]['type'] == 'USER_INPUT'), None)
+            records.append({k: row[k] for k in sorted(row.keys() - STORAGE)})
+    records.sort(key=lambda row: row['step_index'])
+    # The command can share a step with earlier events and the helper invocation.
+    user = next((i for i in reversed(range(len(records))) if records[i]['type'] == 'USER_INPUT'), None)
     if user is not None and text(field(records[user], 'content', 'text')) == '/pi-compact':
-        del steps[steps.index(user):]
+        del records[user:]
     else:
         require(through is not None, 'unverified cutoff')
-    require(steps, 'no prior steps')
-    require(through in (None, steps[-1]), f'cutoff mismatch at step {steps[-1]}')
+    require(records, 'no prior steps')
+    first, last = records[0]['step_index'], records[-1]['step_index']
+    require(through in (None, last), f'cutoff mismatch at step {last}')
 
-    # Local positions need not match step IDs. Reuse the portion no longer
-    # in the rolling source, including open calls if it begins at a result.
-    first = steps[0]
-    rows = [item for item in prior if item[0] < first]
-    pending, seen = {}, set()
-    for _, _, parts, _ in rows:
-        for title, _ in parts:
-            if title.startswith('call '):
-                _, name, cid = title.split()
-                pending[cid] = name
-                seen.add(cid)
-            elif title.startswith('tool '):
-                pending.pop(title.split()[2])
+    # The existing prefix digest locates the exact old cutoff, even between
+    # identical messages. Don't re-project a previously summarized tool result.
     fingerprint = hashlib.sha256()
-    prefix = None
-    for step in steps:
-        row = records[step]
+    start, prefix = 0, None
+    for i, row in enumerate(records):
         fingerprint.update(encode(row).encode() + b'\n')
-        if old.get('origin') == first and step == old['throughEntryId']:
-            require(fingerprint.hexdigest() == old['prefix'], f'source changed through step {step}')
+        if row['type'] not in HIDDEN:
+            prefix = fingerprint.hexdigest()
+            if prefix == old.get('prefix'):
+                start = i+1
+    rows = prior.copy() if start else []
+    # A rolling source may start with results whose calls are in the saved tail.
+    saved_tools = {(s, p[0][0].split()[2]): p[0][0].split()[1]
+                   for s, role, p, _ in prior if role == 'tool'}
+    pending, seen = {}, set()
+    for row in records[start:]:
+        step = row['step_index']
         if prior and step < prior[0][0]:
             continue  # Already covered by the previous summary.
+        cid = row.get('tool_call_id')
+        if not start and (step, cid) in saved_tools and cid not in seen:
+            pending[cid] = saved_tools[step, cid]
+            seen.add(cid)
         try:
             projected = project(row, pending, seen)
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f'step {step}: {exc}') from None
         if projected:
             rows.append(projected)
-            prefix = fingerprint.hexdigest()
     require(rows, 'no visible history')
-    require(not pending, f'{len(pending)} pending calls through step {steps[-1]}')
-    for i, saved in enumerate(prior):
-        require(i < len(rows) and rows[i] == saved, f'saved overlap mismatch at step {saved[0]}')
+    require(not pending, f'{len(pending)} pending calls through step {last}')
+    if prior and not start:
+        require(old.get('origin') != first or first >= prior[0][0],
+                f"source changed through step {old['throughEntryId']}")
+        rows = overlap(prior, rows, first)
     return rows, first, prefix
+
+
+def overlap(prior, rows, first):
+    # Either the saved tail or the rolling source can start inside a tied step.
+    # Match ordered spans, not individual messages with equal text or step IDs.
+    start = next((i for i, r in enumerate(prior) if r[0] >= first), len(prior))
+    if not start:
+        for i, row in enumerate(rows):
+            if row == prior[0] and rows[i:i+len(prior)] == prior:
+                return rows[i:]
+    for i in range(start, len(prior)):
+        if prior[i][0] != first:
+            break
+        if rows[0] == prior[i] and rows[:len(prior)-i] == prior[i:]:
+            return prior[:i] + rows
+    for i, saved in enumerate(prior[start:]):
+        require(i < len(rows) and rows[i] == saved, f'saved overlap mismatch at step {saved[0]}')
+    return prior[:start] + rows
 
 
 def cut(rows):
@@ -258,11 +277,14 @@ def load(data, code):
         tail = raw.decode('utf-8')
     # Reuse the same unambiguous plain projection for old and new checkpoints.
     headers = list(re.finditer('^' + re.escape(head['marker']) + r' (\d+) ([^\n]+)\n', tail, re.M))
-    parts = {}
+    groups = []
     for i, h in enumerate(headers):
         end = headers[i+1].start() if i+1 < len(headers) else len(tail)
-        parts.setdefault(int(h[1]), []).append((h[2], tail[h.end():end-1]))
-    rows = [entry(step, items[0][0].split()[0], items) for step, items in parts.items()]
+        role = h[2].split()[0]
+        if role not in ('call', 'error'):
+            groups.append((int(h[1]), role, []))
+        groups[-1][2].append((h[2], tail[h.end():end-1]))
+    rows = [entry(*group) for group in groups]
     require(rows and rows[0][0] == head['firstKeptEntryId'] and rows[-1][0] == head['throughEntryId'],
             'invalid checkpoint range')
     return summary, rows, head
