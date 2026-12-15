@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -10,15 +11,30 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'skills/pi-compact/scripts/checkp
 BRANCH = '11111111-1111-4111-8111-111111111111'
 OTHER = '22222222-2222-4222-8222-222222222222'
 CODE = hashlib.sha256(BRANCH.encode()).hexdigest()[:12]
-SUMMARY = 'Keep the current release frozen.'
+SUMMARY = 'OLD-SUMMARY-8658'
+PREFIX = 'NEW-PREFIX-5290'
+TOOL = 'TOOL-RESULT-7832'
+TAIL = 'RETAINED-TAIL-2317'
+DELTA = 'UPDATED-SUMMARY-6461'
+MARKERS = (SUMMARY, PREFIX, TOOL, TAIL, DELTA, 'PRIVATE_OLD', 'TAIL-ONLY-2026')
 
 
 def run(*args, stdin='', fails=False):
     proc = subprocess.run([sys.executable, '-I', '-B', str(SCRIPT), *args], cwd=base,
                           env={'HOME': str(base)}, input=stdin.encode(), capture_output=True)
     assert bool(proc.returncode) == fails, (proc.returncode, proc.stderr[:200])
-    if fails:
-        assert b'Traceback' not in proc.stderr and not proc.stdout and str(base).encode() not in proc.stderr
+    if args[0] != 'restore' or fails:
+        channels = proc.stdout + proc.stderr
+        assert len(channels) < 100 and channels.count(b'\n') == 1
+        assert all(marker.encode() not in channels for marker in MARKERS)
+        if fails:
+            assert not proc.stdout and proc.stderr.startswith(b'Checkpoint stopped: ')
+        else:
+            assert not proc.stderr
+            if args[0] == 'save':
+                assert proc.stdout.decode() == f'[pi:{CODE}] 已保存。\n'
+            elif proc.stdout.decode() != '无需压缩。\n':
+                assert re.fullmatch(rb'key=[0-9a-f]{12}-[0-9a-f]{16} summarize=\d+ keep=\d+\n', proc.stdout)
     return proc.stdout.decode()
 
 
@@ -35,7 +51,7 @@ def prepare(lines):
 
 
 def key(output):
-    assert output.startswith('key=' + CODE + '-') and output.endswith(' END\n')
+    assert output.startswith('key=' + CODE + '-')
     return output.split()[0][4:]
 
 
@@ -75,7 +91,7 @@ with TemporaryDirectory(prefix='offline checkpoint ') as directory:
     command['content'] += '<SKILL>expanded instructions</SKILL>'
     out = prepare(business + [command, call])
     assert out == prepare(business)  # not yet flushed
-    assert 'goal' in out and 'PRIVATE_OLD' not in out and 'not business' not in out
+    assert out.endswith(f' summarize=2 keep={len(business)-3}\n')
     assert 'checksum' not in out and marker not in out
     run('save', key(out), stdin='', fails=True)
     receipt = run('save', key(out), stdin=SUMMARY)
@@ -100,16 +116,20 @@ with TemporaryDirectory(prefix='offline checkpoint ') as directory:
 
     # Incremental summary reuse and exclusions for the helper's own control turns.
     more = business + [command, call, dict(type='GENERIC', content='old helper output'),
-                       user('/pi-resume'), call, user('z'*32000), user('final update')]
+                       user('/pi-resume'), call, user(PREFIX), call, dict(type='GENERIC', content=TOOL),
+                       user('z'*32000), user(TAIL)]
     out = prepare(more)
-    assert SUMMARY in out and 'goal' not in out and 'old helper output' not in out
-    assert 'final update' not in out
+    assert out.endswith(f' summarize={len(business)} keep=2\n')
+    run('prepare', '--not-a-flag=' + PREFIX, fails=True)
+    run('save', TOOL, stdin=DELTA, fails=True)
     stale = key(out)
     out = prepare(more + [user('superseded')])
     run('save', stale, stdin=SUMMARY, fails=True)
     assert cp.read_bytes() == original
-    run('save', key(out), stdin='Updated')
-    assert 'final update' in run('restore', CODE) and not tail.exists()
+    run('save', key(out), stdin=DELTA)
+    again = run('restore', CODE)
+    assert again.startswith(SUMMARY + '\n\n' + DELTA + '\n') and not tail.exists()
+    assert again.count(TAIL) == 1 and TOOL not in again and PREFIX not in again
     source.unlink()
     run('prepare', '--branch', BRANCH, fails=True)
     assert 'superseded' in run('restore', CODE)
