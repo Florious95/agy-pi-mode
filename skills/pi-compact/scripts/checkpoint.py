@@ -15,7 +15,7 @@ HIDDEN = ('SYSTEM', 'SYSTEM_MESSAGE', 'THINKING', 'CHECKPOINT')
 
 def require(ok, message):
     if not ok:
-        raise ValueError(message)
+        sys.exit('Checkpoint stopped: ' + message)
 
 
 def encode(obj):
@@ -128,11 +128,9 @@ def cut(rows):
     return 0
 
 
-def render(rows, marker, shorten=False):
-    for step, role, parts, _, _ in rows:
+def render(rows, marker):
+    for step, _, parts, _, _ in rows:
         for title, body in parts:
-            if shorten and role == 'tool' and len(body) > 2000:
-                body = body[:2000] + '\n[omitted %d characters]' % (len(body) - 2000)
             yield f'{marker} {step} {title}\n{body}\n'
 
 
@@ -196,28 +194,18 @@ def prepare(args):
     code = digest(branch.encode())[:12]
     path = checkpoint(code)
     before = get(path)
-    summary, old = '', {}
-    if before:
-        old, summary = unpack(before)
-        if before.startswith(b'PI1 '):
-            summary = summary[:old['summaryChars']]
+    old = unpack(before)[0] if before else {}
     rows = transcript(source, branch, old.get('summarized'))
     start = cut(rows)
     if not start:
         print('无需压缩。')
         return
     # Reserve a line prefix that cannot be confused with a label in the body.
-    used = {len(m[0]) for _, _, parts, _, _ in rows for _, s in parts
+    used = {len(m[0]) for _, _, parts, _, _ in rows[start:] for _, s in parts
             for m in re.finditer(r'^@+(?= )', s, re.M)}
-    used.update(len(m[0]) for m in re.finditer(r'^@+(?= )', summary, re.M))
     marker = '@@'
     while len(marker) in used:
         marker += '@'
-    split = start
-    if rows[start][1] != 'user':
-        while split and rows[split-1][1] != 'user':
-            split -= 1
-        split = max(0, split - 1)
     head = dict(branch=code, firstKeptEntryId=rows[start][0], throughEntryId=rows[-1][0],
                 estimate=sum(r[3] for r in rows[start:]), marker=marker, previous=digest(before),
                 summarized=rows[start][4])
@@ -225,16 +213,7 @@ def prepare(args):
     tmp = ROOT / ('.' + code + '.pending')
     require(not tmp.is_symlink(), 'refusing symlink')
     atomic(tmp, draft)
-    print(f'key={code}-{digest(draft)[:16]} 脚本独管留尾（不在下文输出）：first={rows[start][0]} through={rows[-1][0]} '
-          f'estimate={head["estimate"]} marker={marker}')
-    if summary:
-        print('Previous summary:\n' + summary)
-    print(marker + ' Earlier turns:')
-    sys.stdout.write(''.join(render(rows[:split], marker, True)))
-    if split != start:
-        print(marker + ' Turn Context (split turn):')
-        sys.stdout.write(''.join(render(rows[split:start], marker, True)))
-    print(marker + ' END')
+    print(f'key={code}-{digest(draft)[:16]} summarize={start} keep={len(rows)-start}')
 
 
 def save(key):
@@ -252,7 +231,13 @@ def save(key):
     head['title'] = summary.replace('## Goal\n', '', 1).splitlines()[0][:60]
     # Publish the small summary last. It references a complete, immutable
     # generation; until that point the previous generation remains usable.
-    old = unpack(before)[0].get('tail') if before else None
+    old = None
+    if before:
+        previous, earlier = unpack(before)
+        old = previous.get('tail')
+        if before.startswith(b'PI1 '):
+            earlier = earlier[:previous['summaryChars']]
+        summary = earlier + '\n\n' + summary
     raw = tail.encode()
     head['tail'] = digest(raw)
     dest = tail_path(code, head['tail'])
@@ -267,7 +252,7 @@ def save(key):
         obsolete = tail_path(code, old)
         if not obsolete.is_symlink() and obsolete.is_file() and digest(get(obsolete)) == old:
             obsolete.unlink()
-    print(f'[pi:{code}] 已保存。请发送 /compact，完成后发送 /pi-resume。')
+    print(f'[pi:{code}] 已保存。')
 
 
 def restore(args):
@@ -284,9 +269,14 @@ def restore(args):
     print(marker + ' END')
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        sys.exit('Checkpoint stopped: invalid command')
+
+
 def main():
     sys.stdout.reconfigure(encoding='utf-8', newline='')
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = Parser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     p = commands.add_parser('prepare')
     p.add_argument('source', type=Path, nargs='?', help='current transcriptPath')
@@ -308,7 +298,6 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (OSError, UnicodeError):
-        sys.exit('Checkpoint stopped: file or encoding error')
-    except (ValueError, KeyError, TypeError, RecursionError) as exc:
-        sys.exit('Checkpoint stopped: ' + str(exc))
+    except Exception:
+        # Exception strings can contain source text, command arguments or paths.
+        sys.exit('Checkpoint stopped: file or data error')
