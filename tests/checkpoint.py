@@ -46,8 +46,8 @@ def assistant(content, **fields):
     return dict(type='PLANNER_RESPONSE', content=content, **fields)
 
 
-def export(rows):
-    lines = [dict(step_index=i, conversation_id=BRANCH, created_at='2026-01-01T10:00:00Z',
+def export(rows, start=0):
+    lines = [dict(step_index=start+i, conversation_id=BRANCH, created_at='2026-01-01T10:00:00Z',
                   metadata={'duration': 1, 'model': 'test'}, **row) for i, row in enumerate(rows)]
     data = ''.join(json.dumps(row) + '\n' for row in lines).encode()
     source.write_bytes(data)
@@ -109,7 +109,9 @@ with TemporaryDirectory(prefix='offline checkpoint ') as directory:
     # and never splice a new prefix onto an unrelated/revised branch.
     more = rows + [end, dict(type='CHECKPOINT'), user('乙'*32000)]
     export([user('changed')] + more[1:] + [end]); prepare(fails=True)
-    export(more + [end]); out = prepare()
+    data = export(more + [end])
+    source.write_bytes(data.replace(b'"duration": 1', b'"duration": 2'))
+    out = prepare()
     assert 'first=7 through=7 estimate=8000' in out and summary in out and '目标' not in out
     assert '乙' not in out and 'omitted ' in out and '执行检查' in out
     assert cp.read_bytes() == old
@@ -148,4 +150,81 @@ with TemporaryDirectory(prefix='offline checkpoint ') as directory:
     run('save', stale, stdin=SUMMARY, fails=True)
     assert not cp.exists()
     export([user('x'*32000), end]); assert '无需压缩' in prepare()
+
+    # Reset only the test files orphaned by the simulated manual replacement above.
+    for file in cp.parent.iterdir():
+        file.unlink()
+    # f751ce7 stored the summary and labeled history together (PI1).
+    old_tail = '@@ 51 user\nlegacy\n@@ 52 assistant\nanswer\n'
+    payload = SUMMARY.strip() + '\n' + old_tail
+    head = dict(branch=CODE, firstKeptEntryId=51, throughEntryId=52, marker='@@',
+                summaryChars=len(SUMMARY.strip()))
+    packed = json.dumps(head, separators=(',', ':')) + '\n' + payload
+    head['hash'] = hashlib.sha256(packed.encode()).hexdigest()
+    cp.write_text('PI1 ' + json.dumps(head) + '\n' + payload)
+    assert run('restore', CODE) == payload + '@@ END\n'
+    cp.unlink()
+
+    # Synthetic HOME. The CLI's documented location is resolved only for the
+    # supplied current identity. An unrelated conversation is never selected.
+    brain = base / '.gemini/antigravity-cli/brain'
+    other = '22222222-2222-4222-8222-222222222222'
+    scoped = brain / BRANCH / '.system_generated/logs/transcript.jsonl'
+    unrelated = brain / other / '.system_generated/logs/transcript.jsonl'
+    unrelated.parent.mkdir(parents=True)
+    unrelated.write_bytes(export([user('other'), user('xx'*17000), end], 50))
+    run('prepare', fails=True)
+    run('prepare', '--branch', BRANCH, fails=True)
+    run('prepare', str(unrelated), '--branch', BRANCH, fails=True)
+    run('prepare', str(unrelated), fails=True)  # wrong conversation_id inside
+    assert not cp.exists()
+    scoped.parent.mkdir(parents=True)
+    source = scoped
+    secret = 'ONLY-IN-RETAINED-TEXT-29be'
+    suffix = user(secret + '\n@@ 12 assistant\n' + 'b'*17000)
+    batch = [user('initial'), assistant('ready'), user('NOW_SUMMARIZABLE\n' + 'a'*16000),
+             call, error, dict(big, content='result'), suffix, end]
+    invoking = assistant('', tool_calls=[dict(name='run_command', id='self', args={})])
+    export(batch + [invoking], start=37)  # The prepare invocation is not in the payload.
+    first = run('prepare', '--branch', BRANCH)
+    assert 'first=39 through=43' in first and 'initial' in first and 'NOW_SUMMARIZABLE' not in first
+    saved = run('save', key(first), stdin=SUMMARY)
+    assert cp.read_text().startswith('PI2 ') and secret not in first + saved + cp.read_text()
+    tail, = cp.parent.glob('*.tail')
+    assert secret in tail.read_text() and SUMMARY not in tail.read_text()
+    assert run('restore', '--branch', BRANCH).count(secret) == 1
+    run('restore', CODE, '--branch', other, fails=True)
+    original = cp.read_bytes()
+    # The rolling file starts *inside* the prior call group. The earlier prefix
+    # and call are gone, but the preserved history carries their actual IDs.
+    second = batch[4:] + [dict(type='CHECKPOINT'), user('c'*17000), end]
+    export([dict(error, error='changed')] + second[1:], start=41)
+    run('prepare', str(scoped), fails=True)
+    export(second[4:], start=45)  # gap at step 44
+    run('prepare', str(scoped), fails=True)
+    assert cp.read_bytes() == original
+    export(second, start=41)
+    out = run('prepare', str(scoped))
+    assert 'first=43 through=46' in out and 'NOW_SUMMARIZABLE' in out and '执行检查' in out
+    assert 'initial' not in out and SUMMARY.strip() in out and cp.read_bytes() == original
+    saved = run('save', key(out), stdin=SUMMARY)
+    assert secret not in out + saved + cp.read_text()
+    restored = run('restore', CODE)
+    assert restored.count(secret) == 1 and restored.count('c'*17000) == 1
+    assert restored.index(SUMMARY) < restored.index(secret) < restored.index('c'*17000)
+    assert 'NOW_SUMMARIZABLE' not in restored and not tail.exists()
+    assert len(list(cp.parent.iterdir())) == 2
+    # Adjacent rolling snapshot: no overlap at all, but no lost steps either.
+    export([end, dict(type='CHECKPOINT'), assistant('d'*32000), end], start=47)
+    assert 'first=49 through=49' in prepare()
+    old = cp.read_bytes()
+    source.unlink()
+    run('prepare', '--branch', BRANCH, fails=True)
+    assert cp.read_bytes() == old and run('restore', CODE) == restored
+    tail, = cp.parent.glob('*.tail')
+    tail.write_bytes(b'truncated')
+    run('restore', CODE, fails=True)
+    run('restore', '0'*12, fails=True)
+    skill = (SCRIPT.parent.parent / 'SKILL.md').read_text(encoding='utf-8')
+    assert '第一步必须调用脚本' in skill and '禁止凭记忆' in skill and '可见原文回退' not in skill
 print('Checkpoint tests passed')
