@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 
 ROOT = Path('.pi-compact')
 BUDGET = 8000
+STORAGE = {'created_at', 'conversation_id', 'model', 'usage', 'metadata', 'thinking', 'source', 'id'}
 
 
 def require(ok, message='unsupported or incomplete transcript'):
@@ -64,9 +65,7 @@ def project(row, pending, seen):
         require(not pending and not row.get('tool_calls'))
         return None
     require(row.get('status', 'DONE') in ('DONE', 'ERROR') and not row.get('truncated'))
-    meta = {'step_index', 'type', 'created_at', 'conversation_id', 'status', 'truncated',
-            'model', 'usage', 'metadata', 'thinking', 'source', 'id'}
-    keys = set(row) - meta
+    keys = set(row) - STORAGE - {'step_index', 'type', 'status', 'truncated'}
     step = row['step_index']
     if kind in ('USER_INPUT', 'PLANNER_RESPONSE', 'AGENT_RESPONSE'):
         user = kind == 'USER_INPUT'
@@ -77,7 +76,6 @@ def project(row, pending, seen):
         require(content or calls)
         role = 'user' if user else 'assistant'
         parts = [(role, content)]
-        size = len(content)
         for call in calls:
             require(isinstance(call, dict) and set(call) <= {'id', 'name', 'args', 'arguments'})
             cid, name = label(call['id']), label(call['name'])
@@ -88,7 +86,6 @@ def project(row, pending, seen):
             require(isinstance(decode(args) if isinstance(args, str) else args, dict))
             args = args if isinstance(args, str) else encode(args)
             parts.append(('call ' + name + ' ' + cid, args))
-            size += len(name) + len(args)
     else:
         require(keys <= {'tool_call_id', 'tool_name', 'name', 'result', 'content', 'error', 'is_error'})
         cid = label(row['tool_call_id'])
@@ -104,44 +101,87 @@ def project(row, pending, seen):
         parts = [('tool ' + name + ' ' + cid + (' failed' if failed else ' result'), result)]
         if error:
             parts.append(('error ' + name + ' ' + cid, error))
-        size = len(result) + len(error)
+    return entry(step, role, parts)
+
+
+def entry(step, role, parts):
+    size = sum(len(s) + (len(title.split()[1]) if title.startswith('call ') else 0)
+               for title, s in parts)
     return step, role, parts, (size + 3) // 4
 
 
-def transcript(source, branch, through, old):
-    rows, pending, seen = [], {}, set()
-    fingerprint = hashlib.sha256()
-    verified = not old
-    terminal = None
+def resolve(source, branch):
+    # Only use the current host identity or an explicitly scoped source.
+    require(source or branch, 'current conversation ID or scoped transcriptPath unavailable')
+    if source is None:
+        source = Path.home() / '.gemini/antigravity-cli/brain' / branch / '.system_generated/logs/transcript.jsonl'
+    if source.parts[-3:] == ('.system_generated', 'logs', 'transcript.jsonl'):
+        owner = source.parent.parent.parent
+        require(owner.parent.name == 'brain' and branch in (None, owner.name), 'different conversation')
+        branch = owner.name
+        require(re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', branch),
+                'expected the current conversation UUID')
+        require(not any(p.is_symlink() for p in list(source.parents)[:3]), 'unsafe transcript directory')
+    require(branch, 'current conversation ID unavailable for this source')
+    require(source.is_file() and not source.is_symlink() and ROOT.resolve() not in source.resolve().parents,
+            'current conversation JSONL missing or unsafe')
+    return source, label(branch)
+
+
+def transcript(source, branch, through, prior, old):
+    # A live transcript may already contain the helper invocation. Only the last
+    # user command can mark this cutoff; earlier /pi-compact commands are history.
+    records = []
     with source.open('rb') as f:
-        for i, raw in enumerate(f):
+        for raw in f:
             row = decode(raw.decode('utf-8'))
-            require(isinstance(row, dict) and type(row.get('step_index')) is int and row['step_index'] == i,
-                    'missing, repeated or out-of-order step')
+            require(isinstance(row, dict) and type(row.get('step_index')) is int, 'missing step ID')
+            step = row['step_index']
+            require(step >= 0 and (not records or step == records[-1]['step_index'] + 1),
+                    'missing or out-of-order step')
             require(row.get('conversation_id', branch) == branch, 'different conversation')
-            entry = project(row, pending, seen)
-            # Older commands are history. Only a final literal command can
-            # delimit an export without an explicit snapshot end.
-            terminal = (fingerprint.hexdigest() if entry and entry[1] == 'user'
-                        and entry[2][0][1] == '/pi-compact' else None)
-            fingerprint.update(raw.rstrip(b'\r\n') + b'\n')
-            if old and i == old['throughEntryId']:
-                require(fingerprint.hexdigest() == old['prefix'], 'source prefix changed')
-                verified = True
-            if entry and (not old or i >= old['firstKeptEntryId']):
-                rows.append(entry)
-    require(verified and rows and not pending, 'missing history or pending tool calls')
-    if terminal is not None:
-        require(through in (None, i-1), 'unverified cutoff')
-        rows.pop()
-        i -= 1
+            records.append(row)
+    require(records, 'empty transcript')
+    user = next((r for r in reversed(records) if r['type'] == 'USER_INPUT'), None)
+    if user and text(field(user, 'content', 'text')) == '/pi-compact':
+        end = user['step_index'] - 1
+        require(through in (None, end), 'conflicting cutoff')
     else:
-        require(through == i, 'unverified cutoff')
-        terminal = fingerprint.hexdigest()
-    require(rows and rows[-1][0] == i and (old or rows[0][1] == 'user'), 'incomplete range')
-    require(not old or (rows[0][0] == old['firstKeptEntryId'] and i >= old['throughEntryId']),
-            'old boundary missing')
-    return rows, terminal
+        end = records[-1]['step_index']
+        require(through == end, 'unverified cutoff')
+
+    # Local positions need not match step IDs. Reuse the portion no longer
+    # in the rolling source, including open calls if it begins at a result.
+    first = records[0]['step_index']
+    require(not prior or first <= prior[-1][0] + 1, 'gap after saved tail')
+    rows = [item for item in prior if item[0] < first]
+    pending, seen = {}, set()
+    for _, _, parts, _ in rows:
+        for title, _ in parts:
+            if title.startswith('call '):
+                _, name, cid = title.split()
+                pending[cid] = name
+                seen.add(cid)
+            elif title.startswith('tool '):
+                pending.pop(title.split()[2])
+    fingerprint = hashlib.sha256()
+    prefix = None
+    for row in records:
+        if row['step_index'] > end:
+            break
+        # A same-origin snapshot also permits checking the summarized prefix.
+        fingerprint.update(encode({k: row[k] for k in sorted(row.keys() - STORAGE)}).encode() + b'\n')
+        if old.get('origin') == first and row['step_index'] == old['throughEntryId']:
+            require(fingerprint.hexdigest() == old['prefix'], 'source prefix changed')
+        if prior and row['step_index'] < prior[0][0]:
+            continue  # Already covered by the previous summary.
+        projected = project(row, pending, seen)
+        if projected:
+            rows.append(projected)
+            prefix = fingerprint.hexdigest()
+    require(rows and not pending, 'missing history or pending tool calls')
+    require(rows[:len(prior)] == prior, 'saved tail missing or changed')
+    return rows, first, prefix
 
 
 def cut(rows):
@@ -185,7 +225,7 @@ def atomic(path, data):
 
 def unpack(data):
     line, sep, body = data.decode('utf-8').partition('\n')
-    require(sep and line.startswith('PI1 '), 'legacy checkpoint: preserve it and use manual boundaries')
+    require(sep and line.startswith(('PI1 ', 'PI2 ')), 'missing or legacy checkpoint; preserve original')
     head = decode(line[4:])
     require(isinstance(head, dict) and head.pop('hash') == digest((encode(head) + '\n' + body).encode()),
             'checkpoint damaged or modified')
@@ -194,24 +234,43 @@ def unpack(data):
 
 def pack(head, body):
     checksum = digest((encode(head) + '\n' + body).encode())
-    return ('PI1 ' + encode(dict(head, hash=checksum)) + '\n' + body).encode()
+    return ('PI2 ' + encode(dict(head, hash=checksum)) + '\n' + body).encode()
+
+
+def tail_path(code, checksum):
+    require(re.fullmatch('[0-9a-f]{64}', checksum), 'invalid tail digest')
+    return ROOT / f'{code}-{checksum[:16]}.tail'
+
+
+def load(data, code):
+    head, summary = unpack(data)
+    require(head['branch'] == code, 'different checkpoint branch')
+    if data.startswith(b'PI1 '):
+        n = head['summaryChars']
+        summary, tail = summary[:n], summary[n+1:]
+    else:
+        raw = get(tail_path(code, head['tail']))
+        require(digest(raw) == head['tail'], 'missing or damaged retained history')
+        tail = raw.decode('utf-8')
+    # Reuse the same unambiguous plain projection for old and new checkpoints.
+    headers = list(re.finditer('^' + re.escape(head['marker']) + r' (\d+) ([^\n]+)\n', tail, re.M))
+    parts = {}
+    for i, h in enumerate(headers):
+        end = headers[i+1].start() if i+1 < len(headers) else len(tail)
+        parts.setdefault(int(h[1]), []).append((h[2], tail[h.end():end-1]))
+    rows = [entry(step, items[0][0].split()[0], items) for step, items in parts.items()]
+    require(rows and rows[0][0] == head['firstKeptEntryId'] and rows[-1][0] == head['throughEntryId'],
+            'invalid checkpoint range')
+    return summary, rows, head
 
 
 def prepare(args):
-    source = args.source
-    require(source.is_file() and not source.is_symlink() and ROOT.resolve() not in source.resolve().parents,
-            'expected a separate regular transcript file')
-    branch = label(args.branch)
+    source, branch = resolve(args.source, args.branch)
     code = digest(branch.encode())[:12]
     path = ROOT / (code + '.md')
     before = get(path)
-    require(before or not path.exists(), 'empty checkpoint')
-    old, summary = None, ''
-    if before:
-        old, body = unpack(before)
-        require(old['branch'] == code, 'different checkpoint branch')
-        summary = body[:old['summaryChars']]
-    rows, fingerprint = transcript(source, branch, args.through, old)
+    summary, prior, old = load(before, code) if path.exists() else ('', [], {})
+    rows, origin, fingerprint = transcript(source, branch, args.through, prior, old)
     start = cut(rows)
     if not start:
         print('无需压缩。')
@@ -228,7 +287,7 @@ def prepare(args):
         while split and rows[split-1][1] != 'user':
             split -= 1
         split = max(0, split - 1)
-    head = dict(branch=code, prefix=fingerprint, firstKeptEntryId=rows[start][0],
+    head = dict(branch=code, origin=origin, prefix=fingerprint, firstKeptEntryId=rows[start][0],
                 throughEntryId=rows[-1][0], estimate=sum(r[3] for r in rows[start:]),
                 marker=marker, split=split != start, previous=digest(before))
     draft = pack(head, ''.join(render(rows[start:], marker)))
@@ -264,27 +323,38 @@ def save(key):
     require((before or not path.exists()) and head['branch'] == code and digest(before) == head.pop('previous'),
             'checkpoint changed')
     head['title'] = summary[len('## Goal'):].strip().splitlines()[0][:60]
-    head['summaryChars'] = len(summary)
-    atomic(path, pack(head, summary + '\n' + tail))
+    # Publish the small summary last. It references a complete, immutable
+    # generation; until that point the previous generation remains usable.
+    old = unpack(before)[0].get('tail') if before else None
+    raw = tail.encode()
+    head['tail'] = digest(raw)
+    dest = tail_path(code, head['tail'])
+    if dest.exists():
+        require(get(dest) == raw, 'existing tail differs')
+    else:
+        require(not dest.is_symlink(), 'refusing symlink')
+        atomic(dest, raw)
+    atomic(path, pack(head, summary))
     tmp.unlink()
+    if old and old != head['tail']:
+        obsolete = tail_path(code, old)
+        if not obsolete.is_symlink() and obsolete.is_file() and digest(get(obsolete)) == old:
+            obsolete.unlink()
     print(f'[pi:{code}] 已保存。请发送 /compact，完成后发送 /pi-resume。')
 
 
 def restore(args):
-    require(re.fullmatch('[0-9a-f]{12}', args.code), 'invalid checkpoint code')
-    head, body = unpack(get(ROOT / (args.code + '.md')))
-    require(head['branch'] == args.code, 'wrong branch')
-    size, marker = head['summaryChars'], head['marker']
-    summary, tail = body[:size], body[size+1:]
-    offsets = list(re.finditer('^' + re.escape(marker) + r' (\d+) ', tail, re.M))
-    steps = [int(m[1]) for m in offsets]
-    require(steps and steps[0] == head['firstKeptEntryId'] and steps[-1] == head['throughEntryId']
-            and set(args.present) <= set(steps), 'invalid checkpoint range')
+    code = args.code
+    if args.branch:
+        current = digest(label(args.branch).encode())[:12]
+        require(code in (None, current), 'different conversation')
+        code = current
+    require(code and re.fullmatch('[0-9a-f]{12}', code), 'invalid checkpoint code')
+    summary, rows, head = load(get(ROOT / (code + '.md')), code)
+    marker = head['marker']
+    require(set(args.present) <= {r[0] for r in rows}, 'invalid checkpoint range')
     print(summary)
-    for i, start in enumerate(offsets):
-        if steps[i] not in args.present:
-            end = offsets[i+1].start() if i+1 < len(offsets) else len(tail)
-            sys.stdout.write(tail[start.start():end])
+    sys.stdout.writelines(render((r for r in rows if r[0] not in args.present), marker))
     print(marker + ' END')
 
 
@@ -293,12 +363,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     p = commands.add_parser('prepare')
-    p.add_argument('source', type=Path)
-    p.add_argument('--branch', required=True, help='verified current conversation ID')
+    p.add_argument('source', type=Path, nargs='?', help='authorized current transcriptPath')
+    p.add_argument('--branch', help='verified current conversation ID')
     p.add_argument('--through', type=int, help='verified last pre-command step of a complete snapshot')
     commands.add_parser('save').add_argument('key')
     p = commands.add_parser('restore')
-    p.add_argument('code')
+    p.add_argument('code', nargs='?')
+    p.add_argument('--branch', help='verified current conversation ID')
     p.add_argument('--present', type=int, nargs='+', default=[], help='steps already present verbatim')
     args = parser.parse_args()
     require(not ROOT.is_symlink(), 'refusing checkpoint directory symlink')
