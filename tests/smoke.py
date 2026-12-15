@@ -25,7 +25,10 @@ with TemporaryDirectory(prefix='agy-pi test ') as tmp:
     skills = home / '.gemini/antigravity-cli/skills'
     core = config / 'agents/core.md'
     hooks = config / 'agy-pi/hooks'
-    for name in ('install.sh', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'agents/core.md',
+    script = 'skills/pi-compact/scripts/checkpoint.py'
+    helper = skills / 'pi-compact/scripts/checkpoint.py'
+    receipt = config / 'agy-pi/installed.json'
+    for name in ('install.sh', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'agents/core.md', script,
                  'hooks/hooks.json', 'hooks/context.py', 'skills/pi-compact/SKILL.md', 'skills/pi-resume/SKILL.md'):
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, repo / name)
@@ -40,6 +43,32 @@ with TemporaryDirectory(prefix='agy-pi test ') as tmp:
     install()
     install()
     assert not (config / 'skills').exists()
+    assert helper.read_bytes() == (repo / script).read_bytes()
+    install('--uninstall')
+    assert not files()
+
+    def prior_install():
+        install()
+        old = json.loads(receipt.read_bytes())
+        del old[script]  # Exact set of managed files before the helper was added.
+        helper.unlink()
+        put(receipt, json.dumps(old))
+
+    prior_install()
+    put(helper, 'unmanaged')
+    install(conflict=True)
+    install('--uninstall')
+    assert files() == {helper: b'unmanaged'}
+    helper.unlink()
+    prior_install()
+    helper.symlink_to(repo / script)
+    install(conflict=True)
+    helper.unlink()
+    install()
+    assert helper.read_bytes() == (repo / script).read_bytes()
+    put(helper, 'edited')
+    install('--uninstall', conflict=True)
+    helper.unlink()
     install('--uninstall')
     assert not files()
     put(config / 'hooks.json', '{"user-hook":{"SessionStart":[{"type":"command","command":"echo OK"}]}}\n')

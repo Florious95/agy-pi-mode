@@ -25,6 +25,7 @@ private = config / "agy-pi"
 skills = home / ".gemini/antigravity-cli/skills"
 manifest = private / "installed.json"
 # Only these destinations may be changed. Never take paths from the manifest.
+helper = "skills/pi-compact/scripts/checkpoint.py"
 files = {
     "LICENSE": private / "LICENSE",
     "THIRD_PARTY_NOTICES.md": private / "THIRD_PARTY_NOTICES.md",
@@ -32,8 +33,10 @@ files = {
     "hooks/hooks.json": private / "hooks/hooks.json",
     "skills/pi-compact/SKILL.md": skills / "pi-compact/SKILL.md",
     "skills/pi-resume/SKILL.md": skills / "pi-resume/SKILL.md",
+    helper: skills / "pi-compact/scripts/checkpoint.py",
     "agents/core.md": config / "agents/core.md",
 }
+previous = set(files) - {helper}  # 3c661fb had no script.
 
 
 def current(path):
@@ -70,8 +73,10 @@ if raw is not None:
         owned = json.loads(raw)
     except ValueError:
         sys.exit(f"Cannot read {manifest}; restore the original manifest first.")
-    if not isinstance(owned, dict) or owned.keys() != files.keys():
+    if not isinstance(owned, dict) or set(owned) not in (previous, set(files)):
         sys.exit(f"Unexpected {manifest}; check the installation version before retrying.")
+    if uninstall and helper not in owned:
+        del files[helper]  # A prior install cannot own a script of this name.
 
 before = {name: current(path) for name, path in files.items()}
 conflicts = [str(files[name]) for name, data in before.items()
