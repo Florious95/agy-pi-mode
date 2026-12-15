@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 手动调用 `/pi-resume`。只恢复上下文，不触发原生 `/compact`，不替换系统消息。
 
-1. 用本会话压前回执 `[pi:短代号]` 或宿主已确认的当前 `conversationId`。两者均不可见时，只核对工作区 `.pi-compact/` 的 `.md` 文件头与当前分支；不按最新或唯一文件猜测。有歧义只列短标题供按编号选择；无依据就停止，不问路径或 ID。
+1. 用本会话压前回执 `[pi:短代号]` 或最新宿主会话上下文的 `Current conversationId`，不用历史或父会话 ID。两者均不可见时，只核对工作区 `.pi-compact/` 的 `.md` 文件头与当前分支；不按最新或唯一文件猜测。有歧义只列短标题供按编号选择；无依据就停止，不问路径或 ID。
 2. 新版 `PI2` 和旧版 `PI1` 在项目根运行 `python3 -I -B "$P" restore "$CODE" --branch "$ID"`（P 为相对本 Skill 目录的 `../pi-compact/scripts/checkpoint.py`，CODE 为已选代号，ID 为当前会话 UUID；缺哪项省略哪项，两者都有则同时传入）。仅当能按位置确认某编号下的**全部事件**都已原样在上下文，才附 `--present N M ...` 排除这些编号；同号仅部分可见时不要排除。脚本按顺序给出摘要、原文和分隔符加 `END`。只用这一次输出，不另读文件，不重切留尾。校验失败、输出截断或来源不符就简报并停，不猜补。
 3. 更早的普通 Markdown 旧档仍按原记录读取摘要及 `firstKeptEntryId` 至 `throughEntryId`（含两端），内嵌段直接取，引用段按授权来源定向取。只读缺段一次，确认连续且工具配对，缺失即停。
 

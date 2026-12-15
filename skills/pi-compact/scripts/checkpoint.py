@@ -10,8 +10,9 @@ from tempfile import NamedTemporaryFile
 
 ROOT = Path('.pi-compact')
 BUDGET = 8000
-STORAGE = {'created_at', 'conversation_id', 'model', 'usage', 'metadata', 'thinking', 'source', 'id'}
-HIDDEN = ('SYSTEM', 'THINKING', 'CHECKPOINT')
+STORAGE = {'created_at', 'conversation_id', 'model', 'usage', 'metadata', 'thinking', 'source', 'id',
+           'cache_read_tokens', 'input_tokens', 'output_tokens'}
+HIDDEN = ('SYSTEM', 'SYSTEM_MESSAGE', 'THINKING', 'CHECKPOINT', 'ERROR_MESSAGE')
 
 
 def require(ok, message='unsupported or incomplete transcript'):
@@ -58,27 +59,36 @@ def text(value):
     return value
 
 
+def user_text(row):
+    # CLI 1.5.22 wraps the actual request before adding metadata and skill text.
+    content = text(field(row, 'content', 'text'))
+    wrapped = re.fullmatch(r'<USER_REQUEST>\n(.*)\n</USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>.*)?', content, re.S)
+    return wrapped[1] if wrapped else content
+
+
 # Each message has one cut position, even for several parallel calls. Headers and IDs
 # aren't charged as message text. Never infer a pairing from adjacency or name.
 def project(row, pending, seen):
     kind = row['type']
     if kind in HIDDEN:
-        require(not pending and not row.get('tool_calls'))
+        require(not pending and not row.get('tool_calls') and not row.get('tool_call_id'))
         return None
-    require(row.get('status', 'DONE') in ('DONE', 'ERROR') and not row.get('truncated'))
-    keys = set(row) - {'step_index', 'type', 'status', 'truncated'}
+    require(not row.get('truncated_fields') and not row.get('truncated'), 'source text truncated')
+    require(row.get('status', 'DONE') in ('DONE', 'ERROR'))
+    keys = set(row) - {'step_index', 'type', 'status', 'truncated', 'truncated_fields'}
     step = row['step_index']
     if kind in ('USER_INPUT', 'PLANNER_RESPONSE', 'AGENT_RESPONSE'):
         user = kind == 'USER_INPUT'
         require(not pending and keys <= {'content', 'text', 'tool_calls'} and row.get('status') != 'ERROR')
         calls = row.get('tool_calls', [])
         require(isinstance(calls, list) and not (user and calls))
-        content = text(field(row, 'content', 'text', default='' if calls else None))
+        content = user_text(row) if user else text(field(row, 'content', 'text', default='' if calls else None))
         require(content or calls)
         role = 'user' if user else 'assistant'
         parts = [(role, content)]
         for call in calls:
             require(isinstance(call, dict) and set(call) <= {'id', 'name', 'args', 'arguments'})
+            require('id' in call, 'tool call lacks a pairing ID')
             cid, name = label(call['id']), label(call['name'])
             require(cid not in seen, 'duplicate tool call ID')
             seen.add(cid)
@@ -89,6 +99,7 @@ def project(row, pending, seen):
             parts.append(('call ' + name + ' ' + cid, args))
     else:
         require(keys <= {'tool_call_id', 'tool_name', 'name', 'result', 'content', 'error', 'is_error'})
+        require('tool_call_id' in row, 'unrecognized event or missing tool result ID')
         cid = label(row['tool_call_id'])
         require(cid in pending, 'unmatched tool result')
         name = pending.pop(cid)
@@ -143,10 +154,12 @@ def transcript(source, branch, through, prior, old):
     records.sort(key=lambda row: row['step_index'])
     # The command can share a step with earlier events and the helper invocation.
     user = next((i for i in reversed(range(len(records))) if records[i]['type'] == 'USER_INPUT'), None)
-    if user is not None and text(field(records[user], 'content', 'text')) == '/pi-compact':
+    if user is not None and user_text(records[user]).strip() == '/pi-compact':
         del records[user:]
-    else:
-        require(through is not None, 'unverified cutoff')
+    elif through is None:
+        # With a not-yet-flushed command, take only a completed prior turn.
+        last_visible = next((r for r in reversed(records) if r['type'] not in HIDDEN), None)
+        require(last_visible and last_visible['type'] != 'USER_INPUT', 'no completed prior turn')
     require(records, 'no prior steps')
     first, last = records[0]['step_index'], records[-1]['step_index']
     require(through in (None, last), f'cutoff mismatch at step {last}')
@@ -166,7 +179,16 @@ def transcript(source, branch, through, prior, old):
     saved_tools = {(s, p[0][0].split()[2]): p[0][0].split()[1]
                    for s, role, p, _ in prior if role == 'tool'}
     pending, seen = {}, set()
+    control = False
     for row in records[start:]:
+        # Prior manual checkpoint turns contain the helper's own output, not
+        # new business history. Never feed a restore back into the next summary.
+        if row['type'] == 'USER_INPUT':
+            request = user_text(row)
+            control = (request != text(field(row, 'content', 'text')) and
+                       request.strip() in ('/pi-compact', '/compact', '/pi-resume'))
+        if control:
+            continue
         step = row['step_index']
         if prior and step < prior[0][0]:
             continue  # Already covered by the previous summary.
@@ -320,7 +342,7 @@ def prepare(args):
     tmp = ROOT / ('.' + code + '.pending')
     require(not tmp.is_symlink(), 'refusing symlink')
     atomic(tmp, draft)
-    print(f'key={code}-{digest(draft)[:16]} first={rows[start][0]} through={rows[-1][0]} '
+    print(f'key={code}-{digest(draft)[:16]} 脚本独管留尾（不在下文输出）：first={rows[start][0]} through={rows[-1][0]} '
           f'estimate={head["estimate"]} marker={marker}')
     if summary:
         print('Previous summary:\n' + summary)

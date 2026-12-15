@@ -97,9 +97,13 @@ with TemporaryDirectory(prefix='agy-pi test ') as tmp:
     log = artifacts / 'synthetic.jsonl'
     put(log, '')
 
-    def fire(event):
+    current_id = '11111111-2222-4333-8444-555555555555'
+    parent_id = 'eeeeeeee-aaaa-4bbb-8ccc-dddddddddddd'
+
+    def fire(event, identity=current_id):
         payload = dict(hookEventName=event, cwd=str(work), workspacePaths=[str(work)],
-                       transcriptPath=str(log), artifactDirectoryPath=str(artifacts))
+                       transcriptPath=str(log), artifactDirectoryPath=str(artifacts),
+                       conversationId=identity, rootConversationId=parent_id)
         command = spec['core-session-context'][event][0]['command']
         python, *args = shlex.split(command)
         assert Path(python).is_absolute() and Path(python).samefile(shutil.which('python3'))
@@ -109,11 +113,14 @@ with TemporaryDirectory(prefix='agy-pi test ') as tmp:
 
     def restored(event, rule):
         text = fire(event)['injectSteps'][0]['systemMessage']['systemMessage']
+        assert text.count(current_id) == 1 and parent_id not in text
         for value in ('GLOBAL_RULE', rule, 'VISIBLE_META', str(work / '.agents/skills/demo/SKILL.md')):
             assert value in text, value
         for value in ('PRIVATE_BODY', 'HIDDEN_META', 'SHADOW_META', 'pi-compact', 'pi-resume'):
             assert value not in text, value
 
+    no_id = fire('SessionStart', None)['injectSteps'][0]['systemMessage']['systemMessage']
+    assert 'Current conversationId' not in no_id and parent_id not in no_id
     restored('SessionStart', 'PROJECT_RULE')
     assert fire('PreInvocation') == {}
     put(work / 'GEMINI.md', 'UPDATED_RULE')
