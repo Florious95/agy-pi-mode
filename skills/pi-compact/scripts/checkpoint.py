@@ -115,6 +115,17 @@ def resolve(source, branch):
     return source, branch
 
 
+def estimate(row, parts):
+    # JS string.length counts UTF-16 code units. Pi counts call names, not IDs.
+    strings = [body for _, body in parts]
+    calls = row.get('tool_calls')
+    if isinstance(calls, list):
+        strings.extend(call['name'] for call in calls
+                       if isinstance(call, dict) and isinstance(call.get('name'), str))
+    units = sum(len(s.encode('utf-16-le')) // 2 for s in strings)
+    return (units + 3) // 4
+
+
 def transcript(source, branch, summarized):
     rows, control = [], False
     prefix = hashlib.sha256()
@@ -146,8 +157,7 @@ def transcript(source, branch, summarized):
                 control = bool(command) and command[0] in CONTROL
             if control:
                 continue
-            size = sum(len(body) for _, body in parts)
-            rows.append((n, role, parts, (size + 3) // 4, prefix.hexdigest()))
+            rows.append((n, role, parts, estimate(row, parts), prefix.hexdigest()))
             prefix.update(line.encode())
             if prefix.hexdigest() == summarized:
                 rows.clear()
@@ -155,11 +165,15 @@ def transcript(source, branch, summarized):
 
 
 def cut(rows):
-    total = 0
+    total, candidate = 0, None
     for i in reversed(range(len(rows))):
+        if rows[i][1] != 'tool':
+            candidate = i
         total += rows[i][3]
         if total >= BUDGET:
-            # Keep adjacent tools together without assigning synthetic IDs.
+            # Pi: first legal cut at or after crossing; back up only for trailing results.
+            if candidate is not None:
+                return candidate
             while i and rows[i][1] == 'tool':
                 i -= 1
             return i
