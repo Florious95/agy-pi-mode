@@ -10,7 +10,10 @@ from tempfile import NamedTemporaryFile
 
 ROOT = Path('.pi-compact')
 BUDGET = 8000
+COMPACT_COMMAND = '/' + Path(__file__).parents[1].name
+CONTROL = (COMPACT_COMMAND, COMPACT_COMMAND.replace('pi-compact', 'pi-resume'), '/compact')
 HIDDEN = ('SYSTEM', 'SYSTEM_MESSAGE', 'THINKING', 'CHECKPOINT')
+PRIVATE = {'thinking', 'thought', 'reasoning', 'reasoning_content', 'metadata', 'usage', 'system_prompt'}
 
 
 def require(ok, message):
@@ -27,11 +30,24 @@ def digest(data):
 
 
 def text(value):
+    if isinstance(value, list) and all(isinstance(p, dict) and isinstance(p.get('text'), str) for p in value):
+        return visible(value)
+    return value if isinstance(value, str) else encode(value)
+
+
+def visible(value):
     if isinstance(value, str):
         return value
-    if isinstance(value, list) and all(isinstance(p, dict) and isinstance(p.get('text'), str) for p in value):
-        return ''.join(p['text'] for p in value)
-    return encode(value)
+    if isinstance(value, list):
+        return ''.join(visible(item) for item in value)
+    if isinstance(value, dict) and value.get('type', 'text') in ('text', 'output_text') and not value.get('thought'):
+        return visible(value.get('text'))
+    return ''
+
+
+def assistant(row):
+    return (str(row.get('source')).upper() == 'MODEL' or str(row.get('role')).lower() == 'assistant'
+            or re.search('ASSISTANT|PLANNER|AGENT_RESPONSE', str(row.get('type')), re.I))
 
 
 def project(row, raw):
@@ -43,8 +59,15 @@ def project(row, raw):
     if row.get('tool_call_id'):
         role = 'tool'
     if role not in ('user', 'assistant', 'tool'):
-        return [('raw', raw)]
-    body = text(row.get('content', row.get('text', row.get('result', ''))))
+        if assistant(row):
+            role = 'assistant'
+        elif row.keys() & PRIVATE:
+            body = visible(row.get('content') or row.get('text') or row.get('result'))
+            return [('raw', body)] if body else []
+        else:
+            return [('raw', raw)]
+    value = row.get('content') or row.get('text') or row.get('result') or ''
+    body = visible(value) if role == 'assistant' else text(value)
     if role == 'user':
         wrapped = re.fullmatch(r'<USER_REQUEST>\n(.*)\n</USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>.*)?', body, re.S)
         if wrapped:
@@ -55,14 +78,19 @@ def project(row, raw):
                                          row.get('tool_call_id')) if s)
         if row.get('is_error') or row.get('status') == 'ERROR' or row.get('error'):
             title += ' failed'
+    if row.get('status') == 'RUNNING':
+        title += ' RUNNING'
     parts = [(title, body)]
     for call in row.get('tool_calls') or []:
+        if not isinstance(call, dict):
+            parts.append(('call', visible(call)))
+            continue
         name = ' '.join(str(s) for s in ('call', call.get('name'), call.get('id')) if s)
-        parts.append((name, text(call.get('args', call.get('arguments', call)))))
+        parts.append((name, text(call.get('args', call.get('arguments', visible(call))))))
     if row.get('error'):
         parts.append(('error', text(row['error'])))
-    if any('\n' in name or '\r' in name for name, _ in parts) or parts == [(title, '')]:
-        return [('raw', raw)]
+    if parts == [(title, '')] and not (role == 'tool' and row.get('status')):
+        return [] if role == 'assistant' or row.keys() & PRIVATE else [('raw', raw)]
     return parts
 
 
@@ -71,13 +99,16 @@ def resolve(source, branch):
     require(source or branch, 'current conversation ID or scoped transcriptPath unavailable')
     if source is None:
         source = Path.home() / '.gemini/antigravity-cli/brain' / branch / '.system_generated/logs/transcript.jsonl'
-    if source.parts[-3:] == ('.system_generated', 'logs', 'transcript.jsonl'):
+    if source.parts[-3:-1] == ('.system_generated', 'logs') and source.name in ('transcript.jsonl', 'transcript_full.jsonl'):
         owner = source.parent.parent.parent
         require(owner.parent.name == 'brain' and branch in (None, owner.name), 'different conversation')
         branch = owner.name
         require(re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', branch),
                 'expected the current conversation UUID')
         require(not any(p.is_symlink() for p in list(source.parents)[:3]), 'unsafe transcript directory')
+        full = source.with_name('transcript_full.jsonl')
+        if not full.is_symlink() and full.is_file() and full.stat().st_size and os.access(full, os.R_OK):
+            source = full
     require(branch, 'current conversation ID unavailable for this source')
     require(source.is_file() and not source.is_symlink() and ROOT.resolve() not in source.resolve().parents,
             'current conversation JSONL missing or unsafe')
@@ -102,10 +133,17 @@ def transcript(source, branch, summarized):
             try:
                 parts = project(row, raw)
             except (AttributeError, TypeError, ValueError, RecursionError):
-                parts = [('raw', raw)]
+                if assistant(row) or row.keys() & PRIVATE:
+                    body = visible(row.get('content') or row.get('text'))
+                    parts = [('assistant', body)] if body else []
+                else:
+                    parts = [('raw', raw)]
+            if not parts:
+                continue
             role = parts[0][0].split()[0]
             if role == 'user':
-                control = parts[0][1].strip() in ('/pi-compact', '/compact', '/pi-resume')
+                command = parts[0][1].split(maxsplit=1)
+                control = bool(command) and command[0] in CONTROL
             if control:
                 continue
             size = sum(len(body) for _, body in parts)
@@ -189,13 +227,16 @@ def checkpoint(code):
     return path
 
 
-def prepare(args):
+def compact(args):
     source, branch = resolve(args.source, args.branch)
     code = digest(branch.encode())[:12]
     path = checkpoint(code)
     before = get(path)
-    old = unpack(before)[0] if before else {}
-    rows = transcript(source, branch, old.get('summarized'))
+    previous = unpack(before)[0] if before else {}
+    require(previous.get('branch', code) == code, 'different checkpoint branch')
+    summary = sys.stdin.buffer.read().decode('utf-8').strip()
+    require(summary, 'empty summary')
+    rows = transcript(source, branch, previous.get('summarized'))
     start = cut(rows)
     if not start:
         print('无需压缩。')
@@ -206,39 +247,11 @@ def prepare(args):
     marker = '@@'
     while len(marker) in used:
         marker += '@'
-    head = dict(branch=code, firstKeptEntryId=rows[start][0], throughEntryId=rows[-1][0],
-                estimate=sum(r[3] for r in rows[start:]), marker=marker, previous=digest(before),
-                summarized=rows[start][4])
-    draft = pack(head, ''.join(render(rows[start:], marker)))
-    tmp = ROOT / ('.' + code + '.pending')
-    require(not tmp.is_symlink(), 'refusing symlink')
-    atomic(tmp, draft)
-    print(f'key={code}-{digest(draft)[:16]} summarize={start} keep={len(rows)-start}')
-
-
-def save(key):
-    require(re.fullmatch(r'[0-9a-f]{12}-[0-9a-f]{16}', key), 'invalid draft key')
-    code, expected = key.split('-')
-    path, tmp = checkpoint(code), ROOT / ('.' + code + '.pending')
-    draft = get(tmp)
-    require(digest(draft)[:16] == expected, 'missing or superseded draft')
-    head, tail = unpack(draft)
-    summary = sys.stdin.buffer.read().decode('utf-8').strip()
-    require(summary, 'empty summary')
-    before = get(path)
-    require((before or not path.exists()) and head['branch'] == code and digest(before) == head.pop('previous'),
-            'checkpoint changed')
-    head['title'] = summary.replace('## Goal\n', '', 1).splitlines()[0][:60]
-    # Publish the small summary last. It references a complete, immutable
-    # generation; until that point the previous generation remains usable.
-    old = None
-    if before:
-        previous, earlier = unpack(before)
-        old = previous.get('tail')
-        if before.startswith(b'PI1 '):
-            earlier = earlier[:previous['summaryChars']]
-        summary = earlier + '\n\n' + summary
-    raw = tail.encode()
+    head = dict(branch=code, full=source.name == 'transcript_full.jsonl',
+                firstKeptEntryId=rows[start][0], throughEntryId=rows[-1][0],
+                estimate=sum(r[3] for r in rows[start:]), marker=marker, summarized=rows[start][4],
+                title=summary.replace('## Goal\n', '', 1).splitlines()[0][:60])
+    raw = ''.join(render(rows[start:], marker)).encode()
     head['tail'] = digest(raw)
     dest = tail_path(code, head['tail'])
     if dest.exists():
@@ -246,13 +259,84 @@ def save(key):
     else:
         require(not dest.is_symlink(), 'refusing symlink')
         atomic(dest, raw)
+    view, first, parts = read_view(branch, code, summary, raw)
+    if parts:
+        head['parts'] = parts
+    require(get(path) == before, 'checkpoint changed')
     atomic(path, pack(head, summary))
-    tmp.unlink()
+    try:
+        atomic(view, first)
+    except OSError:
+        if before:
+            atomic(path, before)
+        else:
+            path.unlink()
+        raise
+    for key in previous.get('parts', []):
+        if key not in parts and re.fullmatch('[0-9a-f]{64}', key):
+            part = ROOT / f'{code}-{key[:16]}.part'
+            if not part.is_symlink() and part.is_file() and digest(get(part)) == key:
+                part.unlink()
+    old = previous.get('tail')
     if old and old != head['tail']:
         obsolete = tail_path(code, old)
         if not obsolete.is_symlink() and obsolete.is_file() and digest(get(obsolete)) == old:
             obsolete.unlink()
     print(f'[pi:{code}] 已保存。')
+
+
+def read_end(data, start, header=b''):
+    # Native read_file counts UTF-8 including "N: " prefixes and newlines.
+    pos, left = start, 46080 - (len(header) + 3 if header else 0)
+    for n in range(2 if header else 1, 801):
+        left -= len(f'{n}: ')
+        if left <= 0:
+            break
+        end = data.find(b'\n', pos, pos + left)
+        if end < 0:
+            end = min(len(data), pos + left)
+            while end < len(data) and data[end] & 0xc0 == 0x80:
+                end -= 1
+            return end
+        left -= end + 1 - pos
+        pos = end + 1
+        if pos == len(data):
+            break
+    return pos
+
+
+def read_view(branch, code, summary, raw):
+    require(re.fullmatch('[a-zA-Z0-9_-]+', branch), 'invalid conversation ID')
+    path = ROOT / (branch + '.read.md')
+    require(not path.is_symlink(), 'refusing symlink')
+    data = summary.encode() + b'\n' + raw
+    if data.endswith(b'\n'):
+        data = data[:-1]
+
+    def link(key):
+        return f'PI_NEXT {code}-{key[:16]}.part\n'.encode()
+
+    pages, start = [], 0
+    while read_end(data, start) < len(data):
+        end = read_end(data, start, link('0' * 16))
+        # Avoid a spurious 801st empty line in readers that retain trailing LF.
+        if data[end-1:end] == b'\n':
+            end -= 1
+        pages.append(data[start:end])
+        start = end
+    # Link immutable overflow pages backwards. Only the first path is stable.
+    first, parts = data[start:], []
+    for page in reversed(pages):
+        key = digest(first)
+        dest = ROOT / f'{code}-{key[:16]}.part'
+        if dest.exists():
+            require(get(dest) == first, 'existing read part differs')
+        else:
+            require(not dest.is_symlink(), 'refusing symlink')
+            atomic(dest, first)
+        parts.append(key)
+        first = link(key) + page
+    return path, first, parts
 
 
 def restore(args):
@@ -262,11 +346,11 @@ def restore(args):
         require(code in (None, current), 'different conversation')
         code = current
     require(code and re.fullmatch('[0-9a-f]{12}', code), 'invalid checkpoint code')
-    summary, tail, head = load(get(checkpoint(code)), code)
-    marker = head['marker']
-    print(summary)
-    sys.stdout.write(tail)
-    print(marker + ' END')
+    path = checkpoint(code)
+    summary, tail, _ = load(get(path), code)
+    view, first, _ = read_view(args.branch or code, code, summary, tail.encode())
+    atomic(view, first)
+    print(view)
 
 
 class Parser(argparse.ArgumentParser):
@@ -278,19 +362,16 @@ def main():
     sys.stdout.reconfigure(encoding='utf-8', newline='')
     parser = Parser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    p = commands.add_parser('prepare')
+    p = commands.add_parser('compact')
     p.add_argument('source', type=Path, nargs='?', help='current transcriptPath')
     p.add_argument('--branch', help='verified current conversation ID')
-    commands.add_parser('save').add_argument('key')
     p = commands.add_parser('restore')
     p.add_argument('code', nargs='?')
     p.add_argument('--branch', help='verified current conversation ID')
     args = parser.parse_args()
     require(not ROOT.is_symlink(), 'refusing checkpoint directory symlink')
-    if args.command == 'prepare':
-        prepare(args)
-    elif args.command == 'save':
-        save(args.key)
+    if args.command == 'compact':
+        compact(args)
     else:
         restore(args)
 
