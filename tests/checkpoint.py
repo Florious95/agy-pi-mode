@@ -1,6 +1,7 @@
 """Offline regression cases for the installed helper, isolated in a temporary HOME."""
 import hashlib
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -22,15 +23,17 @@ def run(*args, stdin='', fails=False):
     proc = subprocess.run([sys.executable, '-I', '-B', str(SCRIPT), *args], cwd=base,
                           env={'HOME': str(base)}, input=stdin.encode(), capture_output=True)
     assert bool(proc.returncode) == fails, (proc.returncode, proc.stderr[:200])
-    if args[0] != 'restore' or fails:
-        channels = proc.stdout + proc.stderr
-        assert len(channels) < 100 and channels.count(b'\n') == 1
-        assert all(marker.encode() not in channels for marker in MARKERS)
-        if fails:
-            assert not proc.stdout and proc.stderr.startswith(b'Checkpoint stopped: ')
-        else:
-            assert not proc.stderr
-            assert proc.stdout.decode() in (f'[pi:{CODE}] 已保存。\n', '无需压缩。\n')
+    channels = proc.stdout + proc.stderr
+    assert len(channels) < 100 and channels.count(b'\n') == 1
+    assert all(marker.encode() not in channels for marker in MARKERS)
+    if fails:
+        assert not proc.stdout and proc.stderr.startswith(b'Checkpoint stopped: ')
+    elif args[0] == 'restore':
+        assert not proc.stderr and proc.stdout.decode().strip() in (
+            f'.pi-compact/{BRANCH}.read.md', f'.pi-compact/{CODE}.read.md')
+    else:
+        assert not proc.stderr
+        assert proc.stdout.decode() in (f'[pi:{CODE}] 已保存。\n', '无需压缩。\n')
     return proc.stdout.decode()
 
 
@@ -46,10 +49,43 @@ def compact(lines, summary=SUMMARY, fails=False):
     return result
 
 
+def read_view(count=1, name=BRANCH):
+    path = root / (name + '.read.md')
+    seen, chunks = set(), []
+    while True:
+        assert path not in seen and path.stat().st_mode & 0o077 == 0
+        seen.add(path)
+        raw = path.read_bytes().decode()
+        lines = raw.split('\n')
+        rendered = '\n'.join(f'{n}: {line}' for n, line in enumerate(lines, 1))
+        assert len(lines) <= 800 and len(rendered.encode()) <= 46080
+        if not raw.startswith('PI_NEXT '):
+            chunks.append(raw)
+            break
+        link, page = raw.split('\n', 1)
+        assert re.fullmatch('PI_NEXT ' + CODE + r'-[0-9a-f]{16}\.part', link)
+        path = root / link[8:]
+        assert hashlib.sha256(path.read_bytes()).hexdigest()[:16] == path.stem[-16:]
+        chunks.append(page)
+    assert len(seen) == count
+    return ''.join(chunks) + '\n'
+
+
+def saved():
+    header, summary = cp.read_text().split('\n', 1)
+    head = json.loads(header[4:])
+    tail = root / (CODE + '-' + head['tail'][:16] + '.tail')
+    return head, summary, tail.read_bytes().decode()
+
+
 # The actual skill contains exactly one invocation, not a shell wrapper.
 skill = (SCRIPT.parent.parent / 'SKILL.md').read_text(encoding='utf-8')
 assert skill.count('checkpoint.py') == 1 and ' compact --branch ' in skill
-assert 'disable-model-invocation: true' in skill
+resume = (SCRIPT.parents[2] / 'pi-resume/SKILL.md').read_text(encoding='utf-8')
+assert all('disable-model-invocation: true' in s for s in (skill, resume))
+assert resume.index('read_file') < resume.index('checkpoint.py') and '恢复不完整' in resume
+assert all(title in skill for title in ('Goal', 'Constraints & Preferences', 'Progress', 'Done',
+           'In Progress', 'Blocked', 'Key Decisions', 'Next Steps', 'Critical Context', 'Relevant Files'))
 
 
 with TemporaryDirectory(prefix='offline checkpoint ') as directory:
@@ -86,15 +122,26 @@ with TemporaryDirectory(prefix='offline checkpoint ') as directory:
                 dict(type='PLANNER_RESPONSE', tool_calls=['unfamiliar call']),
                 dict(type='TOOL_RESPONSE', tool_call_id='unmatched', result='orphan result'),
                 user(marker), dict(type='PLANNER_RESPONSE', content='last answer')]
-    command = user('/pi-compact')
+    business.extend([dict(type='PLANNER_RESPONSE', thinking='not for output', usage='not for output'),
+                     dict(source='MODEL', type='other', metadata='not for output'),
+                     dict(role='assistant', content=[dict(type='thinking', text='not for output'),
+                                                     dict(text='visible message')]),
+                     dict(type='GENERIC', status='RUNNING', content='active result'),
+                     user('/pi-resume with arguments'), dict(type='GENERIC', content='do not echo'),
+                     user('actual final message')])
+    command = user('/pi-compact with arguments')
     command['content'] += '<SKILL>expanded instructions</SKILL>'
     compact(business, summary='', fails=True)
-    receipt = compact(business + [command, call])
+    durable = '## Goal\nReview queue\n## Constraints & Preferences\nOffline; QA signs off'
+    first = durable + '\n## Next Steps\nReview A\n' + SUMMARY
+    receipt = compact(business + [command, call], summary=first)
     assert '[pi:' + CODE + ']' in receipt and marker not in receipt + cp.read_text()
     assert legacy.read_bytes() == old and cp.stat().st_mode & 0o077 == 0
     tail, = root.glob('*.tail')
-    restored = run('restore', '--branch', BRANCH)
-    assert restored == SUMMARY + '\n' + tail.read_text() + '@@@ END\n'
+    restored = read_view()
+    assert restored == first + '\n' + tail.read_text()
+    assert 'visible message' in restored and 'tool GENERIC RUNNING\nactive result' in restored
+    assert 'actual final message' in restored and not any(x in restored for x in ('not for output', 'do not echo'))
     expected = ['x'*32000, 'call run_command\n{"CommandLine":"echo example"}', 'tool GENERIC\nchecksum=179e',
                 'repeated', 'repeated', 'kept\n@@ 12 user\nraw', *business[9:15], 'available fragment',
                 'unfamiliar call', 'orphan result', marker, 'last answer']
@@ -116,13 +163,20 @@ with TemporaryDirectory(prefix='offline checkpoint ') as directory:
     run('compact', '--not-a-flag=' + PREFIX, fails=True)
     compact(more, summary='', fails=True)
     assert cp.read_bytes() == original
-    compact(more, summary=DELTA)
-    again = run('restore', CODE)
-    assert again.startswith(SUMMARY + '\n\n' + DELTA + '\n') and not tail.exists()
+    assert read_view() == restored
+    current = durable + '\n## Progress\n### Done\nA closed\n## Next Steps\nReview B\n' + DELTA
+    compact(more, summary=current)
+    again = read_view()
+    _, summary, recent = saved()
+    assert summary == current and 'Review A' not in summary and summary.count('## Goal') == 1
+    assert again == current + '\n' + recent and TAIL not in summary and not tail.exists()
     assert again.count(TAIL) == 1 and TOOL not in again and PREFIX not in again
     source.unlink()
     run('compact', '--branch', BRANCH, fails=True)
-    assert TAIL in run('restore', CODE)
+    assert TAIL in read_view()
+    (root / (BRANCH + '.read.md')).unlink()
+    run('restore', '--branch', BRANCH)
+    assert read_view() == again
 
     # Matching call and result stay together even at a large terminal output.
     cp.write_bytes(old)  # even a legacy file colliding with our short name must survive
@@ -130,7 +184,7 @@ with TemporaryDirectory(prefix='offline checkpoint ') as directory:
                    tool_calls=[dict(name='read_file', id='t1', arguments='{"Path":"a b"}')]),
                    dict(type='TOOL_RESPONSE', tool_call_id='t1', content='A'*32000, error='missing')])
     assert cp.read_bytes() == legacy.read_bytes() == old
-    restored = run('restore', CODE)
+    restored = read_view()
     assert 'call read_file t1\n{"Path":"a b"}' in restored and 'A'*32000 in restored and 'missing' in restored
     cp.unlink(); cp.symlink_to(source)
     source.write_text('test')
@@ -143,5 +197,43 @@ with TemporaryDirectory(prefix='offline checkpoint ') as directory:
     packed = json.dumps(head, separators=(',', ':')) + '\n' + payload
     head['hash'] = hashlib.sha256(packed.encode()).hexdigest()
     cp.write_text('PI1 ' + json.dumps(head) + '\n' + payload)
-    assert run('restore', CODE) == payload + '@@ END\n'
+    run('restore', CODE)
+    assert read_view(name=CODE) == payload
+
+    # Full vs abbreviated text: four truncated rows, both ends present in
+    # the short preview but a unique inner fact missing. Include an old PI1.
+    full = source.with_name('transcript_full.jsonl')
+    labels = ['first fact', 'inner fact', 'third fact', 'last fact']
+    bodies = [label + 'x' * n for label, n in zip(labels, (22000, 10000, 10000, 1000))]
+    padding = 47052 - sum(len(f'@@ {n} user\n{s}\n') for n, s in enumerate(bodies, 1))
+    bodies[-1] = 'z' * padding + bodies[-1]
+    short = [user('goal')] + [dict(user('fragment'), truncated_fields=['content']) for _ in labels]
+    records = [user('goal')] + [user(s) for s in bodies]
+    full.write_text(''.join(json.dumps(row) + '\n' for row in records))
+    compact(short, current)
+    head, summary, recent = saved()
+    assert head['full'] and summary == current and len(recent.encode()) == 47052
+    preview = recent[:4945] + recent[-4945:]
+    assert labels[0] in preview and labels[-1] in preview and labels[1] not in preview
+    assert read_view(2) == current + '\n' + recent and all(s in recent for s in bodies)
+    assert 'fragment' not in recent
+    before = cp.read_bytes()
+    full.write_text(json.dumps(dict(user('other'), conversation_id=OTHER)))
+    compact(short, fails=True)
+    assert cp.read_bytes() == before and read_view(2) == current + '\n' + recent
+    full.unlink()
+    full.symlink_to(legacy)
+    compact([user('start'), user('v'*32000), user('regular')])
+    assert not saved()[0]['full'] and 'regular' in read_view() and not list(root.glob('*.part'))
+    full.unlink()
+
+    # Both native ceilings, UTF-8 across long lines, and an oversized summary.
+    budget = 46080 - len('1: summary\n2: @@ 1 user\n3: ')
+    for body, pages in [('x'*budget, 1), ('x'*(budget+1), 2),
+                        ('x'*32000 + '\ny'*797, 1), ('x'*32000 + '\ny'*798, 2),
+                        ('行'*33000, 3), (('a'*54 + '\n')*926 + 'last', 2)]:
+        compact([user('start-' + str(len(body))), user(body)], 'summary')
+        assert read_view(pages) == 'summary\n' + saved()[2]
+    compact([user('oversized summary'), user('y'*32000)], 'b'*20000)
+    assert read_view(2) == 'b'*20000 + '\n' + saved()[2]
 print('Checkpoint tests passed')
