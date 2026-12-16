@@ -236,4 +236,48 @@ with TemporaryDirectory(prefix='offline checkpoint ') as directory:
         assert read_view(pages) == 'summary\n' + saved()[2]
     compact([user('oversized summary'), user('y'*32000)], 'b'*20000)
     assert read_view(2) == 'b'*20000 + '\n' + saved()[2]
+    # Pi's projected cut prefers the next legal entry. Only a trailing
+    # result group falls back to the calling assistant, with no clipping.
+    action = dict(type='PLANNER_RESPONSE', tool_calls=[
+        dict(name='read_file', id='test', args={'Path': 'data'})])
+    result = dict(type='GENERIC', content='x'*160000, metadata='not visible')
+    end = dict(type='PLANNER_RESPONSE', content='done')
+    compact([user('pending'), action, result])
+    head, _, recent = saved()
+    assert (head['firstKeptEntryId'], head['estimate']) == (1, 40006)
+    assert 'call read_file test' in recent and 'x'*160000 in recent and 'not visible' not in recent
+    assert read_view(4) == SUMMARY + '\n' + recent
+    compact([user('pending'), action, result, end, user('next')], 'checked data')
+    head, summary, recent = saved()
+    assert (head['firstKeptEntryId'], head['estimate']) == (3, 2)
+    assert summary == 'checked data' and recent == '@@ 3 assistant\ndone\n@@ 4 user\nnext\n'
+    assert read_view() == summary + '\n' + recent and not list(root.glob('*.part'))
+
+    # Five 5k results: only the last separate exchange survives. A parallel
+    # batch is one turn fragment: keep all if pending, none after its reply.
+    ids = 'ABCDE'
+    calls = [dict(name='read_file', id=k, args={'Path': k}) for k in ids]
+    results = [dict(type='GENERIC', tool_call_id=k, content=k*20000) for k in ids]
+    queue = [user('queue'), user('read')]
+    for request, response in zip(calls, results):
+        queue.extend([dict(type='PLANNER_RESPONSE', tool_calls=[request]), response])
+    batch = [user('batch'), user('read'), dict(type='PLANNER_RESPONSE', tool_calls=calls), *results]
+    for history, first, retained, estimate in [
+        (queue, 10, 'E', 5006), (queue + [end], 10, 'E', 5007),
+        (batch, 2, ids, 25027), (batch + [end], 8, '', 1),
+    ]:
+        # Independent snapshots rather than incremental updates of the same prefix.
+        snapshot = [user(f'snapshot {first} {estimate}'), *history[1:]]
+        compact(snapshot)
+        head, _, recent = saved()
+        assert (head['firstKeptEntryId'], head['estimate']) == (first, estimate)
+        for key in ids:
+            assert recent.count(f'call read_file {key}\n') == recent.count(key*20000) == int(key in retained)
+        assert recent.endswith('done\n') == (history[-1] == end)
+
+    # Non-BMP characters count as two UTF-16 units; never cut the user message.
+    compact([user('earlier'), user('🐼'*16000), end])
+    head, _, recent = saved()
+    assert (head['firstKeptEntryId'], head['estimate']) == (1, 8001)
+    assert '🐼'*16000 in recent
 print('Checkpoint tests passed')
