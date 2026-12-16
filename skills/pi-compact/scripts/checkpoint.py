@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 
 ROOT = Path('.pi-compact')
 BUDGET = 8000
+COMPACT_COMMAND = '/' + Path(__file__).parents[1].name
 HIDDEN = ('SYSTEM', 'SYSTEM_MESSAGE', 'THINKING', 'CHECKPOINT')
 
 
@@ -105,7 +106,7 @@ def transcript(source, branch, summarized):
                 parts = [('raw', raw)]
             role = parts[0][0].split()[0]
             if role == 'user':
-                control = parts[0][1].strip() in ('/pi-compact', '/compact', '/pi-resume')
+                control = parts[0][1].strip() in (COMPACT_COMMAND, '/compact', '/pi-resume')
             if control:
                 continue
             size = sum(len(body) for _, body in parts)
@@ -189,13 +190,18 @@ def checkpoint(code):
     return path
 
 
-def prepare(args):
+def compact(args):
     source, branch = resolve(args.source, args.branch)
     code = digest(branch.encode())[:12]
     path = checkpoint(code)
     before = get(path)
-    old = unpack(before)[0] if before else {}
-    rows = transcript(source, branch, old.get('summarized'))
+    previous, earlier = unpack(before) if before else ({}, '')
+    require(previous.get('branch', code) == code, 'different checkpoint branch')
+    if before.startswith(b'PI1 '):
+        earlier = earlier[:previous['summaryChars']]
+    summary = sys.stdin.buffer.read().decode('utf-8').strip()
+    require(summary, 'empty summary')
+    rows = transcript(source, branch, previous.get('summarized'))
     start = cut(rows)
     if not start:
         print('无需压缩。')
@@ -207,38 +213,11 @@ def prepare(args):
     while len(marker) in used:
         marker += '@'
     head = dict(branch=code, firstKeptEntryId=rows[start][0], throughEntryId=rows[-1][0],
-                estimate=sum(r[3] for r in rows[start:]), marker=marker, previous=digest(before),
-                summarized=rows[start][4])
-    draft = pack(head, ''.join(render(rows[start:], marker)))
-    tmp = ROOT / ('.' + code + '.pending')
-    require(not tmp.is_symlink(), 'refusing symlink')
-    atomic(tmp, draft)
-    print(f'key={code}-{digest(draft)[:16]} summarize={start} keep={len(rows)-start}')
-
-
-def save(key):
-    require(re.fullmatch(r'[0-9a-f]{12}-[0-9a-f]{16}', key), 'invalid draft key')
-    code, expected = key.split('-')
-    path, tmp = checkpoint(code), ROOT / ('.' + code + '.pending')
-    draft = get(tmp)
-    require(digest(draft)[:16] == expected, 'missing or superseded draft')
-    head, tail = unpack(draft)
-    summary = sys.stdin.buffer.read().decode('utf-8').strip()
-    require(summary, 'empty summary')
-    before = get(path)
-    require((before or not path.exists()) and head['branch'] == code and digest(before) == head.pop('previous'),
-            'checkpoint changed')
-    head['title'] = summary.replace('## Goal\n', '', 1).splitlines()[0][:60]
-    # Publish the small summary last. It references a complete, immutable
-    # generation; until that point the previous generation remains usable.
-    old = None
-    if before:
-        previous, earlier = unpack(before)
-        old = previous.get('tail')
-        if before.startswith(b'PI1 '):
-            earlier = earlier[:previous['summaryChars']]
+                estimate=sum(r[3] for r in rows[start:]), marker=marker, summarized=rows[start][4],
+                title=summary.replace('## Goal\n', '', 1).splitlines()[0][:60])
+    if earlier:
         summary = earlier + '\n\n' + summary
-    raw = tail.encode()
+    raw = ''.join(render(rows[start:], marker)).encode()
     head['tail'] = digest(raw)
     dest = tail_path(code, head['tail'])
     if dest.exists():
@@ -246,8 +225,10 @@ def save(key):
     else:
         require(not dest.is_symlink(), 'refusing symlink')
         atomic(dest, raw)
+    # Commit the summary only after its retained text is complete.
+    require(get(path) == before, 'checkpoint changed')
     atomic(path, pack(head, summary))
-    tmp.unlink()
+    old = previous.get('tail')
     if old and old != head['tail']:
         obsolete = tail_path(code, old)
         if not obsolete.is_symlink() and obsolete.is_file() and digest(get(obsolete)) == old:
@@ -278,19 +259,16 @@ def main():
     sys.stdout.reconfigure(encoding='utf-8', newline='')
     parser = Parser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    p = commands.add_parser('prepare')
+    p = commands.add_parser('compact')
     p.add_argument('source', type=Path, nargs='?', help='current transcriptPath')
     p.add_argument('--branch', help='verified current conversation ID')
-    commands.add_parser('save').add_argument('key')
     p = commands.add_parser('restore')
     p.add_argument('code', nargs='?')
     p.add_argument('--branch', help='verified current conversation ID')
     args = parser.parse_args()
     require(not ROOT.is_symlink(), 'refusing checkpoint directory symlink')
-    if args.command == 'prepare':
-        prepare(args)
-    elif args.command == 'save':
-        save(args.key)
+    if args.command == 'compact':
+        compact(args)
     else:
         restore(args)
 
