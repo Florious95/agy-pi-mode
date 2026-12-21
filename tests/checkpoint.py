@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -89,8 +90,144 @@ assert all(title in skill for title in ('Goal', 'Constraints & Preferences', 'Pr
            'In Progress', 'Blocked', 'Key Decisions', 'Next Steps', 'Critical Context', 'Relevant Files'))
 
 
-# A converted session's full log may contain only the continuation. The
-# imported decision is visible to the agent, not in any local source row.
+# Wire fixture from Atuin's Step writer (rehydrate.rs) and mngr's agy testing.py;
+# the SQLite schema, not the JSONL, supplies the active imported trajectory.
+def varint(n):
+    return bytes([n]) if n < 128 else bytes([128 | (n & 127)]) + varint(n >> 7)
+
+
+def field(number, value):
+    if isinstance(value, int):
+        return varint(number * 8) + varint(value)
+    if isinstance(value, str):
+        value = value.encode()
+    return varint(number * 8 + 2) + varint(len(value)) + value
+
+
+def fixture(db, history):
+    with sqlite3.connect(db) as conn:
+        conn.executescript('''
+            PRAGMA user_version = 1;
+            CREATE TABLE trajectory_meta(trajectory_id TEXT PRIMARY KEY, cascade_id TEXT,
+                                         trajectory_type INTEGER, source INTEGER);
+            CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER,
+                               step_format INTEGER, step_payload BLOB);
+        ''')
+        conn.execute('INSERT INTO trajectory_meta VALUES (?, ?, 4, 17)', (OTHER, BRANCH))
+        for i, row in enumerate(history):
+            body = row['content']
+            metadata = field(20, field(1, OTHER) + field(2, i) + field(4, BRANCH))
+            if row['type'] == 'USER_INPUT':
+                kind = 14
+                nested = field(19, field(2, body) + field(3, field(1, body)))
+            elif row['type'] == 'PLANNER_RESPONSE':
+                kind = 15
+                response = field(1, body) + field(3, 'PRIVATE_OLD')
+                for call in row.get('tool_calls', []):
+                    response += field(7, field(1, call['id']) + field(2, call['name']) + field(3, call['args']))
+                nested = field(20, response)
+            else:
+                kind = 132
+                metadata += field(4, field(1, row['tool_call_id']) + field(2, row['tool_name']))
+                nested = field(140, field(2, field(1, body)))
+            step = field(1, kind) + field(4, 3) + field(5, metadata) + nested
+            conn.execute('INSERT INTO steps VALUES (?, ?, 3, 0, ?)', (i, kind, step))
+
+
+def prompt(s):
+    return dict(type='USER_INPUT', content=s)
+
+
+def answer(s, **extra):
+    return dict(type='PLANNER_RESPONSE', content=s, **extra)
+
+
+def result(s):
+    return dict(type='GENERIC', tool_name='read_file', tool_call_id='x', content=s)
+
+
+# The large result crosses K: the legal cut is the next user, well below 8k.
+# Neither the summary nor the continuation carries these imported originals.
+tool = answer('', tool_calls=[dict(name='read_file', id='x', args='{"Path":"a"}')])
+complete = [prompt('a'*1080000), tool, result('z'*40000), prompt('A17 原始约束\n  keep spaces  ' + 'r'*29000),
+            answer('B29 选择琥珀色'), prompt('repeat'), tool, result('C38\n🐼'), answer('repeat'),
+            prompt('continue'), answer('OK')]
+complete = [dict(row, step_index=i, conversation_id=BRANCH) for i, row in enumerate(complete)]
+continuation = complete[-2:]
+insufficient = ('missing', 'conflict', 'wrong-id', 'gap', 'truncated', 'unsupported', 'no-overlap')
+for case in ('reference', 'import', 'rewind', 'overlap', 'short', *insufficient):
+    with TemporaryDirectory(prefix='offline trajectory ') as directory:
+        base = Path(directory)
+        root = base / '.pi-compact'
+        cp = root / (CODE + '.md')
+        app = base / '.gemini/antigravity-cli'
+        source = app / 'brain' / BRANCH / '.system_generated/logs/transcript_full.jsonl'
+        source.parent.mkdir(parents=True)
+        regular = source.with_name('transcript.jsonl')
+        db = app / 'conversations' / (BRANCH + '.db')
+        db.parent.mkdir()
+        lines = continuation
+        if case == 'reference':
+            compact(complete)
+            reference = read_view()
+            assert saved()[0]['firstKeptEntryId'] == 3
+            assert 7200 < saved()[0]['estimate'] < 8000 and 'PRIVATE_OLD' not in reference
+            assert 'A17 原始约束\n  keep spaces  ' in reference and 'B29 选择琥珀色' in reference
+            assert 'C38\n🐼' in reference and 'A17' not in SUMMARY and 'B29' not in SUMMARY
+            continue
+        if case == 'short':
+            compact([dict(prompt('ordinary'), step_index=0)])
+            assert read_view() == SUMMARY + '\n@@ 0 user\nordinary\n'
+            good = cp.read_bytes()
+            run('compact', '--imported', '--branch', BRANCH, stdin=DELTA, fails=True)
+            assert cp.read_bytes() == good
+            compact(['{"step_index":71,"text":"arbitrary ordinary text"}'])
+            assert 'arbitrary ordinary text' in read_view()
+            continue
+        if case in ('overlap', 'truncated', 'no-overlap'):
+            alternate = complete.copy()
+            if case == 'truncated':
+                alternate[3] = dict(alternate[3], content='cut', truncated_fields=['content'])
+            if case == 'no-overlap':
+                alternate = alternate[:-2]
+            regular.write_text(''.join(json.dumps(s) + '\n' for s in alternate))
+        elif case != 'missing':
+            fixture(db, complete)
+            regular.write_text(''.join(json.dumps(s) + '\n' for s in continuation))
+            if case == 'rewind':
+                lines = [dict(lines[0], content='abandoned'), dict(lines[1], content='old'), *lines]
+            if case == 'conflict':
+                lines = [dict(lines[0], content='unrelated'), lines[1]]  # same final OK
+            if case in ('wrong-id', 'gap', 'unsupported'):
+                with sqlite3.connect(db) as conn:
+                    if case == 'unsupported':
+                        conn.execute('UPDATE steps SET step_format=1 WHERE idx=4')
+                    elif case == 'wrong-id':
+                        conn.execute('UPDATE trajectory_meta SET cascade_id=?', (OTHER,))
+                    else:
+                        conn.execute('DELETE FROM steps WHERE idx=5')
+        before = {p: p.read_bytes() for p in db.parent.iterdir()}
+        if case in insufficient:
+            compact(lines, fails=True)
+            assert not cp.exists() and not (root / (BRANCH + '.read.md')).exists()
+            assert SUMMARY in (root / (CODE + '.partial.md')).read_text()
+        else:
+            compact(lines)
+            assert read_view() == reference  # equality includes labels, roles, exact originals and order
+            (root / (BRANCH + '.read.md')).unlink()
+            run('restore', '--branch', BRANCH)
+            assert read_view() == reference
+            if case == 'import':
+                run('compact', '--imported', '--branch', BRANCH, stdin=SUMMARY)
+                assert read_view() == reference
+                good = {p: p.read_bytes() for p in root.iterdir()}
+                compact([dict(lines[0], content='not in DB')], DELTA, fails=True)
+                assert good == {p: p.read_bytes() for p in root.iterdir()}
+        assert before == {p: p.read_bytes() for p in db.parent.iterdir()}
+
+
+# Without any evidence of a missing prefix, ordinary unindexed logs retain
+# the original short-session behavior, even if the summary adds a new fact.
 for body in (TAIL, '', None, 'x'*50000):
     with TemporaryDirectory(prefix='imported checkpoint ') as directory:
         base = Path(directory)

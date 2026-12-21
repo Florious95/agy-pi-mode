@@ -1,10 +1,12 @@
 """Keep recent conversation text and a separate semantic summary."""
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 from tempfile import NamedTemporaryFile
 
@@ -105,7 +107,7 @@ def resolve(source, branch):
         branch = owner.name
         require(re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', branch),
                 'expected the current conversation UUID')
-        require(not any(p.is_symlink() for p in list(source.parents)[:3]), 'unsafe transcript directory')
+        require(not any(p.is_symlink() for p in list(source.parents)[:5]), 'unsafe transcript directory')
         full = source.with_name('transcript_full.jsonl')
         if not full.is_symlink() and full.is_file() and os.access(full, os.R_OK):
             regular = source.with_name('transcript.jsonl')
@@ -127,41 +129,225 @@ def estimate(row, parts):
     return (units + 3) // 4
 
 
-def transcript(source, branch, summarized):
-    rows, control = [], False
-    prefix = hashlib.sha256()
+def fields(data):
+    """Read the public Step fixture's protobuf wire types, not arbitrary text in the blob."""
+    pos = 0
+
+    def number():
+        nonlocal pos
+        value = 0
+        for shift in range(0, 70, 7):
+            byte = data[pos]
+            pos += 1
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+        raise ValueError
+
+    values = {}
+    while pos < len(data):
+        key, wire = divmod(number(), 8)
+        if not key:
+            raise ValueError
+        if wire == 0:
+            value = number()
+        else:
+            size = number() if wire == 2 else {1: 8, 5: 4}[wire]
+            value = data[pos:pos+size]
+            if len(value) != size:
+                raise ValueError
+            pos += size
+        values.setdefault(key, []).append(value)
+    return values
+
+
+def string(data, key):
+    return data.get(key, [b''])[0].decode('utf-8')
+
+
+def step_row(kind, payload, index, branch, trajectory):
+    # gemini_coder.Step fields verified against Atuin's writer and mngr's fixtures.
+    step = fields(payload)
+    if step[1] != [kind]:
+        raise ValueError
+    metadata = fields(step.get(5, [b''])[0])
+    if 20 in metadata:
+        info = fields(metadata[20][0])
+        if ((1 in info and string(info, 1) != trajectory) or (4 in info and string(info, 4) != branch)
+                or (2 in info and info[2] != [index])):
+            raise ValueError
+    if kind == 14:
+        user = fields(step[19][0])
+        body = string(user, 1) or string(user, 2) or '\n'.join(string(fields(i), 1) for i in user[3])
+        if not body:
+            raise ValueError
+        return dict(type='USER_INPUT', content=body)
+    if kind == 15:
+        answer = fields(step[20][0])
+        calls = [dict(id=string(call, 1), name=string(call, 2), args=string(call, 3))
+                 for call in map(fields, answer.get(7, []))]
+        return dict(type='PLANNER_RESPONSE', content=string(answer, 1), tool_calls=calls)
+    if kind == 132:
+        call = fields(metadata[4][0])
+        result = fields(fields(step[140][0])[2][0])
+        return dict(type='GENERIC', content=string(result, 1),
+                    tool_name=string(call, 2), tool_call_id=string(call, 1))
+    raise ValueError
+
+
+def records(source, branch):
+    result = []
     with source.open('r', encoding='utf-8', errors='replace', newline='') as f:
-        for n, line in enumerate(f):
-            raw = line.rstrip('\r\n')
+        for line in f:
             try:
-                row = json.loads(raw)
+                row = json.loads(line)
             except (ValueError, RecursionError):
                 row = None
             if not isinstance(row, dict):
                 row = {}
             require(row.get('conversation_id', branch) == branch, 'different conversation')
-            if row.get('type') in HIDDEN:
-                continue
-            try:
-                parts = project(row, raw)
-            except (AttributeError, TypeError, ValueError, RecursionError):
-                if assistant(row) or row.keys() & PRIVATE:
-                    body = visible(row.get('content') or row.get('text'))
-                    parts = [('assistant', body)] if body else []
-                else:
-                    parts = [('raw', raw)]
-            if not parts:
-                continue
-            role = parts[0][0].split()[0]
-            if role == 'user':
-                command = parts[0][1].split(maxsplit=1)
-                control = bool(command) and command[0] in CONTROL
-            if control:
-                continue
-            rows.append((n, role, parts, estimate(row, parts), prefix.hexdigest()))
-            prefix.update(line.encode())
-            if prefix.hexdigest() == summarized:
-                rows.clear()
+            result.append((row, line))
+    return result
+
+
+def database(path, branch):
+    # The conversation's own active trajectory, never a parent, summary index or a sibling.
+    for suffix in ('', '-wal', '-shm', '-journal'):
+        require(not Path(str(path) + suffix).is_symlink(), 'unsafe conversation database')
+    require(not any(p.is_symlink() for p in list(path.parents)[:3]), 'unsafe conversation directory')
+    # Do not create a WAL or SHM file next to an offline snapshot.
+    wal = Path(str(path) + '-wal')
+    uri = path.absolute().as_uri() + '?mode=ro'
+    if Path(str(path) + '-journal').exists():
+        raise ValueError
+    if not wal.exists():
+        uri += '&immutable=1'
+    elif not Path(str(path) + '-shm').is_file():
+        raise ValueError
+    result = []
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute('PRAGMA trusted_schema = OFF')
+        db.execute('PRAGMA query_only = ON')
+        db.execute('BEGIN')
+        meta = db.execute('SELECT cascade_id, trajectory_id, trajectory_type FROM trajectory_meta').fetchall()
+        if len(meta) != 1 or meta[0][0] != branch or not meta[0][1] or meta[0][2] != 4:
+            raise ValueError
+        control = False
+        for i, kind, status, fmt, payload in db.execute(
+                'SELECT idx, step_type, status, step_format, step_payload FROM steps ORDER BY idx'):
+            if i != len(result):
+                raise ValueError
+            if kind in (23, 101) or (control and kind != 14):
+                row = dict(type='SYSTEM_MESSAGE')
+            else:
+                if fmt != 0 or status != 3:
+                    raise ValueError
+                row = step_row(kind, payload, i, branch, meta[0][1])
+                if kind == 14:
+                    control = is_control(project(row, '')[0][1])
+            row['step_index'] = i
+            result.append((row, encode(row) + '\n'))
+    return result
+
+
+def is_control(body):
+    words = body.split(maxsplit=1)
+    return bool(words) and words[0] in CONTROL
+
+
+def verify_suffix(entries, current):
+    # Rewinds can reuse a step index. Only the DB-verified active suffix counts.
+    observed = transcript(entries, None)
+    if not observed:
+        raise ValueError
+    boundary = None
+    for n, role, parts, _, _ in reversed(observed):
+        i = entries[n][0].get('step_index')
+        if type(i) is not int:
+            raise ValueError
+        if boundary is not None and i >= boundary:
+            break
+        if (i not in current or role != current[i][1] or
+                [s for _, s in parts] != [s for _, s in current[i][2]]):
+            raise ValueError
+        boundary = i
+    return boundary, entries[observed[-1][0]][0]['step_index']
+
+
+def history(source, branch, imported):
+    log = records(source, branch)
+    if (source.name not in ('transcript.jsonl', 'transcript_full.jsonl') or
+            source.parts[-3:-1] != ('.system_generated', 'logs')):
+        if imported:
+            raise ValueError
+        return log
+    owner = source.parents[2]
+    ids = [row.get('step_index') for row, _ in log]
+    regular = source.with_name('transcript.jsonl')
+    older = []
+    if source != regular and not regular.is_symlink() and regular.is_file() and os.access(regular, os.R_OK):
+        older = records(regular, branch)
+    other = [row.get('step_index') for row, _ in older]
+    native = log and log[0][0].get('type') in (*HIDDEN, 'USER_INPUT', 'PLANNER_RESPONSE', 'AGENT_RESPONSE', 'GENERIC')
+    gap = native and type(ids[0]) is int and ids[0] > 0
+    longer = native and other and type(ids[-1]) is int and type(other[-1]) is int and other[-1] > ids[-1]
+    db = owner.parents[1] / 'conversations' / (branch + '.db')
+    imported = imported or (owner / 'atuin.json').is_file()
+    irregular = native and all(type(i) is int for i in ids) and ids != list(range(len(ids)))
+    if not (imported or gap or longer or ((not log or irregular) and db.is_file())):
+        return log
+    if db.is_file() or db.is_symlink():
+        active = database(db, branch)
+        current = {row[0]: row for row in transcript(active, None)}
+        boundary, end = verify_suffix(log, current)
+        if longer:
+            _, end = verify_suffix(older, current)
+        if end != max(current) or (imported and boundary <= min(current)):
+            raise ValueError
+        return active
+
+    # Only an unbroken, untruncated alternate log with an exact shared
+    # boundary can supply missing rows without an active trajectory.
+    if not gap or other != list(range(len(other))) or ids != list(range(ids[0], ids[0] + len(ids))):
+        raise ValueError
+    start = ids[0]
+    shared = older[start:min(len(other), ids[-1]+1)]
+    if not any(a.get('type') in ('USER_INPUT', 'PLANNER_RESPONSE') for a, _ in shared):
+        raise ValueError
+    if any(project(a, s) != project(b, t) for (a, s), (b, t) in zip(shared, log)):
+        raise ValueError
+    merged = older[:start] + log + older[ids[-1]+1:]
+    if any(row.get('truncated_fields') for row, _ in merged):
+        raise ValueError
+    return merged
+
+
+def transcript(entries, summarized):
+    rows, control = [], False
+    prefix = hashlib.sha256()
+    for n, (row, line) in enumerate(entries):
+        raw = line.rstrip('\r\n')
+        if row.get('type') in HIDDEN:
+            continue
+        try:
+            parts = project(row, raw)
+        except (AttributeError, TypeError, ValueError, RecursionError):
+            if assistant(row) or row.keys() & PRIVATE:
+                body = visible(row.get('content') or row.get('text'))
+                parts = [('assistant', body)] if body else []
+            else:
+                parts = [('raw', raw)]
+        if not parts:
+            continue
+        role = parts[0][0].split()[0]
+        if role == 'user':
+            control = is_control(parts[0][1])
+        if control:
+            continue
+        rows.append((n, role, parts, estimate(row, parts), prefix.hexdigest()))
+        prefix.update(line.encode())
+        if prefix.hexdigest() == summarized:
+            rows.clear()
     return rows
 
 
@@ -252,8 +438,16 @@ def compact(args):
     require(previous.get('branch', code) == code, 'different checkpoint branch')
     summary = sys.stdin.buffer.read().decode('utf-8').strip()
     require(summary, 'empty summary')
-    rows = transcript(source, branch, previous.get('summarized'))
-    # A zero cut keeps every local row; imported context may exist only in the summary.
+    try:
+        entries = history(source, branch, args.imported)
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, sqlite3.Error, OSError):
+        partial = ROOT / (code + '.partial.md')
+        if not before and not partial.exists() and not partial.is_symlink():
+            atomic(partial, ('INCOMPLETE: summary only\n' + summary).encode())
+            sys.exit('Checkpoint stopped: summary only; originals unverified; do not run /compact')
+        sys.exit('Checkpoint stopped: originals unverified; existing files kept; do not run /compact')
+    rows = transcript(entries, previous.get('summarized'))
+    # A zero cut keeps every row; it is not a test for a complete source.
     rows = rows[cut(rows):]
     require(rows or not previous, 'no visible history; prior checkpoint kept; do not run /compact')
     # Reserve a line prefix that cannot be confused with a label in the body.
@@ -378,6 +572,7 @@ def main():
     parser = Parser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     p = commands.add_parser('compact')
+    p.add_argument('--imported', action='store_true', help='require verified pre-conversion history')
     p.add_argument('source', type=Path, nargs='?', help='current transcriptPath')
     p.add_argument('--branch', help='verified current conversation ID')
     p = commands.add_parser('restore')
