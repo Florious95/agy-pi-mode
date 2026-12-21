@@ -16,7 +16,8 @@ PREFIX = 'NEW-PREFIX-5290'
 TOOL = 'TOOL-RESULT-7832'
 TAIL = 'RETAINED-TAIL-2317'
 DELTA = 'UPDATED-SUMMARY-6461'
-MARKERS = (SUMMARY, PREFIX, TOOL, TAIL, DELTA, 'PRIVATE_OLD', 'TAIL-ONLY-2026')
+IMPORTED = 'IMPORTED-ONLY-4892'
+MARKERS = (SUMMARY, PREFIX, TOOL, TAIL, DELTA, IMPORTED, 'PRIVATE_OLD', 'TAIL-ONLY-2026')
 
 
 def run(*args, stdin='', fails=False):
@@ -33,7 +34,7 @@ def run(*args, stdin='', fails=False):
             f'.pi-compact/{BRANCH}.read.md', f'.pi-compact/{CODE}.read.md')
     else:
         assert not proc.stderr
-        assert proc.stdout.decode() in (f'[pi:{CODE}] 已保存。\n', '无需压缩。\n')
+        assert proc.stdout.decode() == f'[pi:{CODE}] 已保存。\n'
     return proc.stdout.decode()
 
 
@@ -88,6 +89,48 @@ assert all(title in skill for title in ('Goal', 'Constraints & Preferences', 'Pr
            'In Progress', 'Blocked', 'Key Decisions', 'Next Steps', 'Critical Context', 'Relevant Files'))
 
 
+# A converted session's full log may contain only the continuation. The
+# imported decision is visible to the agent, not in any local source row.
+for body in (TAIL, '', None, 'x'*50000):
+    with TemporaryDirectory(prefix='imported checkpoint ') as directory:
+        base = Path(directory)
+        root = base / '.pi-compact'
+        cp = root / (CODE + '.md')
+        source = base / '.gemini/antigravity-cli/brain' / BRANCH / '.system_generated/logs/transcript_full.jsonl'
+        source.parent.mkdir(parents=True)
+        lines = [user(body)] if body else []
+        if body is not None:
+            lines.extend([user('/pi-compact'), dict(type='GENERIC', content='control only')])
+        compact(lines, IMPORTED)
+        head, summary, recent = saved()
+        assert head['full'] and summary == IMPORTED and IMPORTED not in source.read_text()
+        assert recent == (f'@@ 0 user\n{body}\n' if body else '')
+        assert head['firstKeptEntryId'] == head['throughEntryId'] == (0 if body else None)
+        assert head['estimate'] == (len(body or '') + 3) // 4
+        pages = 2 if body and len(body) > 46080 else 1
+        assert read_view(pages) == IMPORTED + '\n' + recent
+        (root / (BRANCH + '.read.md')).unlink()
+        run('restore', '--branch', BRANCH)
+        assert read_view(pages) == IMPORTED + '\n' + recent
+
+        # An empty retry must not replace a good checkpoint or its overflow pages.
+        before = {p: p.read_bytes() for p in root.iterdir()}
+        compact([user('/pi-compact')], DELTA, fails=True)
+        assert before == {p: p.read_bytes() for p in root.iterdir()}
+        if body == TAIL:
+            compact([*lines, user('/pi-resume'), user(PREFIX)], IMPORTED + '\n' + DELTA)
+            assert read_view() == IMPORTED + '\n' + DELTA + '\n' + recent + f'@@ 4 user\n{PREFIX}\n'
+        elif body is None:
+            # A zero-byte full log must not hide a usable regular transcript.
+            source.write_bytes(b'')
+            source.with_name('transcript.jsonl').write_text(json.dumps(user(PREFIX)))
+            run('compact', str(source), stdin=IMPORTED)
+            assert read_view() == IMPORTED + f'\n@@ 0 user\n{PREFIX}\n'
+        elif not body:
+            next(root.glob('*.tail')).unlink()
+            run('restore', '--branch', BRANCH, fails=True)
+
+
 with TemporaryDirectory(prefix='offline checkpoint ') as directory:
     base = Path(directory)
     root = base / '.pi-compact'
@@ -103,7 +146,8 @@ with TemporaryDirectory(prefix='offline checkpoint ') as directory:
     run('compact', str(source), '--branch', OTHER, fails=True)
     run('prepare', fails=True)
     run('save', TOOL, fails=True)
-    assert '无需压缩' in compact([user('short')]) and not cp.exists()
+    compact([user('short')], summary='  ', fails=True)
+    assert not cp.exists()
 
     # Source order, not numerical order. The same index or same body isn't an identity.
     marker = 'TAIL-ONLY-2026'
