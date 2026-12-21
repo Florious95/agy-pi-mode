@@ -210,7 +210,7 @@ def records(source, branch):
     return result
 
 
-def database(path, branch):
+def database(path, branch, minimum):
     # The conversation's own active trajectory, never a parent, summary index or a sibling.
     for suffix in ('', '-wal', '-shm', '-journal'):
         require(not Path(str(path) + suffix).is_symlink(), 'unsafe conversation database')
@@ -232,6 +232,10 @@ def database(path, branch):
         meta = db.execute('SELECT cascade_id, trajectory_id, trajectory_type FROM trajectory_meta').fetchall()
         if len(meta) != 1 or meta[0][0] != branch or not meta[0][1] or meta[0][2] != 4:
             raise ValueError
+        # A shorter store cannot add a prefix. Do not impose its wire format
+        # or index layout on a self-contained ordinary log.
+        if minimum and db.execute('SELECT count(*) FROM steps').fetchone()[0] <= minimum:
+            return []
         control = False
         for i, kind, status, fmt, payload in db.execute(
                 'SELECT idx, step_type, status, step_format, step_payload FROM steps ORDER BY idx'):
@@ -255,11 +259,15 @@ def is_control(body):
     return bool(words) and words[0] in CONTROL
 
 
-def verify_suffix(entries, current):
-    # Rewinds can reuse a step index. Only the DB-verified active suffix counts.
-    observed = transcript(entries, None)
+def verify_suffix(entries, observed, current):
     if not observed:
         raise ValueError
+    # A converter may restart or omit indices. Require the entire projected
+    # log to equal the terminal DB slice; never search for a matching turn.
+    tail = list(current.values())[-len(observed):]
+    if len(tail) == len(observed) and all(a[1:3] == b[1:3] for a, b in zip(observed, tail)):
+        return tail[0][0], tail[-1][0]
+    # Rewinds can reuse a step index. Only the DB-verified active suffix counts.
     boundary = None
     for n, role, parts, _, _ in reversed(observed):
         i = entries[n][0].get('step_index')
@@ -293,19 +301,26 @@ def history(source, branch, imported):
     longer = native and other and type(ids[-1]) is int and type(other[-1]) is int and other[-1] > ids[-1]
     db = owner.parents[1] / 'conversations' / (branch + '.db')
     imported = imported or (owner / 'atuin.json').is_file()
-    irregular = native and all(type(i) is int for i in ids) and ids != list(range(len(ids)))
-    if not (imported or gap or longer or ((not log or irregular) and db.is_file())):
-        return log
     if db.is_file() or db.is_symlink():
-        active = database(db, branch)
+        observed = transcript(log, None)
+        optional = not (imported or longer)
+        if optional and (any(row[1] == 'raw' for row in observed) or
+                         (not gap and sum(row[3] for row in observed) >= BUDGET)):
+            return log
+        active = database(db, branch, len(observed) if optional else 0)
         current = {row[0]: row for row in transcript(active, None)}
-        boundary, end = verify_suffix(log, current)
+        if optional and len(current) <= len(observed):
+            return log
+        boundary, end = verify_suffix(log, observed, current)
         if longer:
-            _, end = verify_suffix(older, current)
+            _, end = verify_suffix(older, transcript(older, None), current)
         if end != max(current) or (imported and boundary <= min(current)):
             raise ValueError
         return active
 
+    # Sparse/repeated IDs alone do not establish that anything is missing.
+    if not (imported or longer or (gap and other and other[0] == 0)):
+        return log
     # Only an unbroken, untruncated alternate log with an exact shared
     # boundary can supply missing rows without an active trajectory.
     if not gap or other != list(range(len(other))) or ids != list(range(ids[0], ids[0] + len(ids))):

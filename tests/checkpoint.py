@@ -134,6 +134,18 @@ def fixture(db, history):
             conn.execute('INSERT INTO steps VALUES (?, ?, 3, 0, ?)', (i, kind, step))
 
 
+# Actual synthetic Step bytes generated with unmodified user_step, assistant_step
+# and generic_tool_step from imbue-ai/mngr@57bcd0f75f84 (resources/testing.py).
+# In particular user_step uses query (19.1), not our fixture's response/items.
+external_steps = [
+    (14, '080e20032a060a02080918049a01130a11496d706f72746564206661637420503734'),
+    (15, '080f20032a060a02080a1802a201330a067665726966791a0b505249564154455f4f4c443a1c0a01781209726561645f66696c651a0c7b2250617468223a2261227d'),
+    (132, '08840120032a240a02080b1802221c0a01781209726561645f66696c651a0c7b2250617468223a2261227de2081312110a0f457861637420726573756c7420cea9'),
+    (14, '080e20032a060a02080c18049a010a0a08636f6e74696e7565'),
+    (15, '080f20032a060a02080d1802a201040a024f4b'),
+]
+
+
 def prompt(s):
     return dict(type='USER_INPUT', content=s)
 
@@ -155,7 +167,7 @@ complete = [prompt('a'*1080000), tool, result('z'*40000), prompt('A17 原始约�
 complete = [dict(row, step_index=i, conversation_id=BRANCH) for i, row in enumerate(complete)]
 continuation = complete[-2:]
 insufficient = ('missing', 'conflict', 'wrong-id', 'gap', 'truncated', 'unsupported', 'no-overlap')
-for case in ('reference', 'import', 'rewind', 'overlap', 'short', *insufficient):
+for case in ('reference', 'import', 'rewind', 'reset', 'no-index', 'overlap', 'short', 'external', *insufficient):
     with TemporaryDirectory(prefix='offline trajectory ') as directory:
         base = Path(directory)
         root = base / '.pi-compact'
@@ -175,6 +187,26 @@ for case in ('reference', 'import', 'rewind', 'overlap', 'short', *insufficient)
             assert 'A17 原始约束\n  keep spaces  ' in reference and 'B29 选择琥珀色' in reference
             assert 'C38\n🐼' in reference and 'A17' not in SUMMARY and 'B29' not in SUMMARY
             continue
+        if case == 'external':
+            fixture(db, [])
+            with sqlite3.connect(db) as conn:
+                conn.executemany('INSERT INTO steps VALUES (?, ?, 3, 0, ?)',
+                                 [(i, kind, bytes.fromhex(raw)) for i, (kind, raw) in enumerate(external_steps)])
+            expected = (SUMMARY + '\n@@ 0 user\nImported fact P74\n@@ 1 assistant\nverify\n'
+                        '@@ 1 call read_file x\n{"Path":"a"}\n@@ 2 tool read_file x\nExact result Ω\n'
+                        '@@ 3 user\ncontinue\n@@ 4 assistant\nOK\n')
+            for log in ([dict(prompt('continue'), step_index=3), dict(answer('OK'), step_index=4)],
+                        [prompt('continue'), answer('OK')],
+                        [dict(prompt('continue'), step_index=0), dict(answer('OK'), step_index=1)]):
+                regular.write_text(''.join(json.dumps(row) + '\n' for row in log))
+                compact(log)
+                assert read_view() == expected
+                (root / (BRANCH + '.read.md')).unlink()
+                run('restore', '--branch', BRANCH)
+                assert read_view() == expected
+            compact([prompt('unrelated'), answer('OK')], fails=True)
+            assert read_view() == expected
+            continue
         if case == 'short':
             compact([dict(prompt('ordinary'), step_index=0)])
             assert read_view() == SUMMARY + '\n@@ 0 user\nordinary\n'
@@ -183,6 +215,16 @@ for case in ('reference', 'import', 'rewind', 'overlap', 'short', *insufficient)
             assert cp.read_bytes() == good
             compact(['{"step_index":71,"text":"arbitrary ordinary text"}'])
             assert 'arbitrary ordinary text' in read_view()
+            sparse = [dict(row, step_index=n) for row, n in zip(
+                [prompt('A'), answer('same'), answer('same'), prompt('B')], (51, 901, 901, 4))]
+            compact(sparse)
+            ordinary = read_view()
+            assert ordinary.count('same') == 2 and ordinary.endswith('@@ 3 user\nB\n')
+            fixture(db, sparse)
+            with sqlite3.connect(db) as conn:
+                conn.execute('UPDATE steps SET idx=idx+100')
+            compact(sparse)
+            assert read_view() == ordinary
             continue
         if case in ('overlap', 'truncated', 'no-overlap'):
             alternate = complete.copy()
@@ -191,9 +233,16 @@ for case in ('reference', 'import', 'rewind', 'overlap', 'short', *insufficient)
             if case == 'no-overlap':
                 alternate = alternate[:-2]
             regular.write_text(''.join(json.dumps(s) + '\n' for s in alternate))
-        elif case != 'missing':
+        elif case == 'missing':
+            # Positive evidence of an import; an isolated sparse index is not evidence.
+            (source.parents[2] / 'atuin.json').write_text('{"steps":["a","b"],"rows":[]}')
+        else:
             fixture(db, complete)
-            regular.write_text(''.join(json.dumps(s) + '\n' for s in continuation))
+            if case == 'reset':
+                lines = [dict(row, step_index=i) for i, row in enumerate(continuation)]
+            if case == 'no-index':
+                lines = [prompt('continue'), answer('OK')]
+            regular.write_text(''.join(json.dumps(s) + '\n' for s in lines))
             if case == 'rewind':
                 lines = [dict(lines[0], content='abandoned'), dict(lines[1], content='old'), *lines]
             if case == 'conflict':
