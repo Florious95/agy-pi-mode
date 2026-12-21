@@ -44,9 +44,11 @@ agy --agent core
 
 在同一项目、同一会话里，每次发送一条，等上一步完成。无需复制路径或会话 ID。
 
-1. `/pi-compact`：模型从当前上下文概括目标、约束、进度、决策、下一步及关键事实，把短摘要直接交给随附脚本。脚本一次完成取文、选切点和保存，按 8,000 估算 token 选留尾切点。**看到 `[pi:…] 已保存` 后再继续**；若提示无需压缩或来源不可用，就停在这一步。
+1. `/pi-compact`：模型从当前上下文概括目标、约束、进度、决策、下一步及关键事实，把短摘要直接交给随附脚本。脚本一次完成取文、选切点和保存，按 8,000 估算 token 选留尾切点。**只有本次收到 `[pi:…] 已保存` 才能继续**。其他情况（包括旧版的“无需压缩”）都停在这一步，不要执行 `/compact`。
 2. `/compact`：由 [Antigravity 原生命令](https://antigravity.google/docs/commands/compact/) 压缩上下文。两个 Skill 都不会替你执行它。
-3. `/pi-resume`：直接用原生 `read_file` 恢复当前会话的摘要和近期原文，通常一次，超过宿主单次上限才续读。不扫描或猜测最近的文件。
+3. `/pi-resume`：直接用原生 `read_file` 恢复当前会话的摘要和可用的近期原文，通常一次，超过宿主单次上限才续读。不扫描或猜测最近的文件。
+
+**8,000 是留尾预算，不是保存门槛。** 转换会话时，模型可能看得到导入的前情，而本地日志只记录转换后的几条消息。前情靠模型写进摘要；若切点在首条，就完整保留本地可用原文。日志可读但没有业务正文时，首次只保存摘要；已有检查点则保留旧档并报停。若旧版未保存就已执行 `/compact`，`/pi-resume` 不能补回缺失的内容，只能从原 Pi 会话、已有备份或仍可见的上下文找回线索。
 
 Pi 默认保留 20,000，本项目固定为 8,000。按每条可见正文（含工具调用名和参数）的 UTF-16 码元数除以 4 向上取整，再从末尾累加。达到预算时按 [Pi 1.10 的切点规则](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/src/core/compaction/compaction.ts#L815)，从该处或之后首个非工具结果开始保留。如果末尾只剩工具结果，则回到调用处整组保留，不截正文。工具结论由当前摘要承接，不像 Pi 那样额外调用模型总结半轮。已保存的检查点不重切，新规则从下一次成功保存起生效。
 
@@ -56,7 +58,7 @@ Pi 默认保留 20,000，本项目固定为 8,000。按每条可见正文（含�
 
 ### 脚本怎样取得原文
 
-[脚本](skills/pi-compact/scripts/checkpoint.py) 按 `core` 注入的当前 `conversationId` 定向读取 `~/.gemini/antigravity-cli/brain/<conversationId>/.system_generated/logs/`，也可用宿主提供的当前 `transcriptPath`。有同会话可读、非空、非符号链接的 `transcript_full.jsonl` 时优先使用，否则读 `transcript.jsonl`。不扫描其他会话，不取最新文件，不用父会话 ID。旧 Markdown 不影响执行，不会被认成本轮历史。
+[脚本](skills/pi-compact/scripts/checkpoint.py) 按 `core` 注入的当前 `conversationId` 定向读取 `~/.gemini/antigravity-cli/brain/<conversationId>/.system_generated/logs/`，也可用宿主提供的当前 `transcriptPath`。优先使用同会话可读、非空、非符号链接的 `transcript_full.jsonl`，否则读 `transcript.jsonl`；若只有空的完整日志，也可保存摘要。不扫描其他会话，不取最新文件，不用父会话 ID。旧 Markdown 不影响执行，不会被认成本轮历史。
 
 [官方钩子文档](https://antigravity.google/docs/hooks/) 说明了这些字段和路径，不保证单独的 [Skill](https://antigravity.google/docs/skills/) 能得到它们。宿主未提供当前身份或无法读取源文件时，报告原因，不现场写替代脚本或凭记忆重建历史。
 

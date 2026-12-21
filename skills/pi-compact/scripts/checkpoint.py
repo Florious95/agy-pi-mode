@@ -107,8 +107,9 @@ def resolve(source, branch):
                 'expected the current conversation UUID')
         require(not any(p.is_symlink() for p in list(source.parents)[:3]), 'unsafe transcript directory')
         full = source.with_name('transcript_full.jsonl')
-        if not full.is_symlink() and full.is_file() and full.stat().st_size and os.access(full, os.R_OK):
-            source = full
+        if not full.is_symlink() and full.is_file() and os.access(full, os.R_OK):
+            regular = source.with_name('transcript.jsonl')
+            source = full if full.stat().st_size or not regular.exists() else regular
     require(branch, 'current conversation ID unavailable for this source')
     require(source.is_file() and not source.is_symlink() and ROOT.resolve() not in source.resolve().parents,
             'current conversation JSONL missing or unsafe')
@@ -228,8 +229,9 @@ def load(data, code):
         n = head['summaryChars']
         summary, tail = summary[:n], summary[n+1:]
     else:
-        raw = get(tail_path(code, head['tail']))
-        require(digest(raw) == head['tail'], 'missing or damaged retained history')
+        path = tail_path(code, head['tail'])
+        raw = get(path)
+        require(path.is_file() and digest(raw) == head['tail'], 'missing or damaged retained history')
         tail = raw.decode('utf-8')
     return summary, tail, head
 
@@ -251,21 +253,20 @@ def compact(args):
     summary = sys.stdin.buffer.read().decode('utf-8').strip()
     require(summary, 'empty summary')
     rows = transcript(source, branch, previous.get('summarized'))
-    start = cut(rows)
-    if not start:
-        print('无需压缩。')
-        return
+    # A zero cut keeps every local row; imported context may exist only in the summary.
+    rows = rows[cut(rows):]
+    require(rows or not previous, 'no visible history; prior checkpoint kept; do not run /compact')
     # Reserve a line prefix that cannot be confused with a label in the body.
-    used = {len(m[0]) for _, _, parts, _, _ in rows[start:] for _, s in parts
+    used = {len(m[0]) for _, _, parts, _, _ in rows for _, s in parts
             for m in re.finditer(r'^@+(?= )', s, re.M)}
     marker = '@@'
     while len(marker) in used:
         marker += '@'
     head = dict(branch=code, full=source.name == 'transcript_full.jsonl',
-                firstKeptEntryId=rows[start][0], throughEntryId=rows[-1][0],
-                estimate=sum(r[3] for r in rows[start:]), marker=marker, summarized=rows[start][4],
+                firstKeptEntryId=rows[0][0] if rows else None, throughEntryId=rows[-1][0] if rows else None,
+                estimate=sum(r[3] for r in rows), marker=marker, summarized=rows[0][4] if rows else None,
                 title=summary.replace('## Goal\n', '', 1).splitlines()[0][:60])
-    raw = ''.join(render(rows[start:], marker)).encode()
+    raw = ''.join(render(rows, marker)).encode()
     head['tail'] = digest(raw)
     dest = tail_path(code, head['tail'])
     if dest.exists():
